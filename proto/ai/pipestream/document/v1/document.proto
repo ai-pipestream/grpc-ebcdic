@@ -169,6 +169,10 @@ message Document {
   // collectors never collide because each names its source. Extension
   // beyond the upstream dialect.
   repeated GenerationTrace generation_traces = 32;
+
+  // Time-aligned audio/video transcript tracks (schema 1.12; fields 16..32
+  // are pipestream extensions).
+  repeated TrackItem tracks = 33;
 }
 
 // CollectorWarning is one warning a collector raised while reading the
@@ -602,10 +606,9 @@ message FineRef {
 
 // TrackSource identifies a cue in a media track (audio, video, subtitles).
 //
-// The Pydantic model carries a `kind: Literal["track"]` discriminator field.
-// On the wire, that role is played by the parent `SourceType` oneof tag:
-// selecting `track` already identifies the variant. We deliberately omit a
-// redundant `kind` string field here.
+// `end_time == start_time` represents a documented instant; `end_time < start_time`
+// is invalid. The Pydantic model carries a `kind: Literal["track"]` discriminator
+// field; on the wire that role is played by the parent `SourceType` oneof tag.
 message TrackSource {
   double start_time = 1;
   double end_time = 2;
@@ -839,6 +842,10 @@ enum DocItemLabel {
   DOC_ITEM_LABEL_ALGORITHM = 33;
   // A block quotation; carried on a TextItem, rendered as "text".
   DOC_ITEM_LABEL_QUOTE = 34;
+  // Time-aligned media transcript (schema 1.12, upstream tag 31; deviated
+  // to 35 here because 31..34 are occupied by SEAL..QUOTE). Set label_raw
+  // = "track".
+  DOC_ITEM_LABEL_TRACK = 35;
 }
 
 // Script defines the vertical positioning of text.
@@ -1643,6 +1650,59 @@ message PictureMeta {
   // manifest item id, an office relationship id).
   optional string source_id = 14;
   map<string, google.protobuf.Value> custom_fields = 100;
+}
+
+// Closed MIME types accepted by docling-core MediaRef (MEDIA_EXTENSIONS).
+enum MediaMimeType {
+  MEDIA_MIME_TYPE_UNSPECIFIED = 0;
+  MEDIA_MIME_TYPE_MP3 = 1;    // audio/mpeg
+  MEDIA_MIME_TYPE_M4A = 2;    // audio/mp4
+  MEDIA_MIME_TYPE_AAC = 3;    // audio/aac
+  MEDIA_MIME_TYPE_OGG = 4;    // audio/ogg
+  MEDIA_MIME_TYPE_WAV = 5;    // audio/wav
+  MEDIA_MIME_TYPE_FLAC = 6;   // audio/flac
+  MEDIA_MIME_TYPE_WMA = 7;    // audio/x-ms-wma
+  MEDIA_MIME_TYPE_AIFF = 8;   // audio/x-aiff
+  MEDIA_MIME_TYPE_MP4 = 9;    // video/mp4
+  MEDIA_MIME_TYPE_WEBM = 10;  // video/webm
+  MEDIA_MIME_TYPE_MKV = 11;   // video/x-matroska
+  MEDIA_MIME_TYPE_MOV = 12;   // video/quicktime
+  MEDIA_MIME_TYPE_M4V = 13;   // video/x-m4v
+  MEDIA_MIME_TYPE_WMV = 14;   // video/x-ms-wmv
+  MEDIA_MIME_TYPE_ASF = 15;   // video/x-ms-asf
+  MEDIA_MIME_TYPE_AVI = 16;   // video/x-msvideo
+  MEDIA_MIME_TYPE_MPG = 17;   // video/mpeg
+  MEDIA_MIME_TYPE_FLV = 18;   // video/x-flv
+}
+
+// MediaRef references an audio or video recording (data: URIs are rejected;
+// remote URLs are stored and never fetched).
+message MediaRef {
+  MediaMimeType mimetype = 1;
+  oneof uri {
+    string url = 2;
+    string file_path = 3;
+  }
+}
+
+// TrackItem represents a time-aligned audio/video transcript track (schema 1.12).
+message TrackItem {
+  string self_ref = 1;
+  optional RefItem parent = 2;
+  repeated RefItem children = 3;
+  ContentLayer content_layer = 4;
+  optional FloatingMeta meta = 5;
+  DocItemLabel label = 6;
+  repeated ProvenanceItem prov = 7;
+  repeated RefItem captions = 8;
+  repeated RefItem references = 9;
+  repeated RefItem footnotes = 10;
+  optional ImageRef image = 11;
+  repeated SourceType source = 12;
+  repeated FineRef comments = 13;
+  optional string label_raw = 14;
+  optional MediaRef audio = 15;
+  optional MediaRef video = 16;
 }
 
 // DescriptionMetaField contains an AI-generated detailed description.
