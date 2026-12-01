@@ -1184,7 +1184,8 @@ message TextItemBase {
   repeated InlineSpan spans = 14;
 
   // Admonition kind for callout blocks (info, warning, note, tip), when the
-  // source marks one (extension beyond the upstream dialect).
+  // source marks one (extension beyond the upstream dialect). Raw fallback;
+  // prefer admonition_kind_enum when set.
   optional string admonition_kind = 15;
 
   // Raw label fallback for forward-compatibility with newer label vocabularies.
@@ -1235,6 +1236,21 @@ message TextItemBase {
   // The source's named page style this item belongs to, for header and
   // footer text that repeats on every page of that style.
   optional string page_style_name = 27;
+
+  // Typed admonition kind for callout blocks when known; unset when unknown
+  // (admonition_kind holds the raw spelling).
+  optional AdmonitionKind admonition_kind_enum = 28;
+}
+
+// AdmonitionKind classifies callout blocks across Confluence and markup inputs.
+enum AdmonitionKind {
+  ADMONITION_KIND_UNSPECIFIED = 0;
+  ADMONITION_KIND_INFO = 1;
+  ADMONITION_KIND_WARNING = 2;
+  ADMONITION_KIND_NOTE = 3;
+  ADMONITION_KIND_TIP = 4;
+  ADMONITION_KIND_IMPORTANT = 5;
+  ADMONITION_KIND_CAUTION = 6;
 }
 
 // A markup attribute's decoded value and source spelling. Presence distinguishes
@@ -1411,7 +1427,9 @@ message Size {
 
 // DescriptionAnnotation is a text description annotation on a picture or table.
 message DescriptionAnnotation {
-  string kind = 1;
+  // Deprecated: the enclosing PictureAnnotation/TableAnnotation oneof types this
+  // arm; reserve field 1 on the next breaking pass.
+  string kind = 1 [deprecated = true];
   string text = 2;
   string provenance = 3;
 }
@@ -1435,14 +1453,18 @@ message PictureClassificationClass {
 
 // PictureClassificationData contains classification results for a picture.
 message PictureClassificationData {
-  string kind = 1;
+  // Deprecated: the enclosing PictureAnnotation/TableAnnotation oneof types this
+  // arm; reserve field 1 on the next breaking pass.
+  string kind = 1 [deprecated = true];
   string provenance = 2;
   repeated PictureClassificationClass predicted_classes = 3;
 }
 
 // PictureMoleculeData contains chemical structure information for a picture.
 message PictureMoleculeData {
-  string kind = 1;
+  // Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+  // field 1 on the next breaking pass.
+  string kind = 1 [deprecated = true];
   string smi = 2;
   double confidence = 3;
   string class_name = 4;
@@ -1452,7 +1474,9 @@ message PictureMoleculeData {
 
 // PictureTabularChartData contains tabular chart data extracted from a picture.
 message PictureTabularChartData {
-  string kind = 1;
+  // Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+  // field 1 on the next breaking pass.
+  string kind = 1 [deprecated = true];
   string title = 2;
   TableData chart_data = 3;
 }
@@ -1466,7 +1490,9 @@ message ChartLine {
 
 // PictureLineChartData contains line chart data extracted from a picture.
 message PictureLineChartData {
-  string kind = 1;
+  // Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+  // field 1 on the next breaking pass.
+  string kind = 1 [deprecated = true];
   string title = 2;
   string x_axis_label = 3;
   string y_axis_label = 4;
@@ -1481,7 +1507,9 @@ message ChartBar {
 
 // PictureBarChartData contains bar chart data extracted from a picture.
 message PictureBarChartData {
-  string kind = 1;
+  // Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+  // field 1 on the next breaking pass.
+  string kind = 1 [deprecated = true];
   string title = 2;
   string x_axis_label = 3;
   string y_axis_label = 4;
@@ -1501,7 +1529,9 @@ message ChartStackedBar {
 
 // PictureStackedBarChartData contains stacked bar chart data.
 message PictureStackedBarChartData {
-  string kind = 1;
+  // Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+  // field 1 on the next breaking pass.
+  string kind = 1 [deprecated = true];
   string title = 2;
   string x_axis_label = 3;
   string y_axis_label = 4;
@@ -1516,7 +1546,9 @@ message ChartSlice {
 
 // PicturePieChartData contains pie chart data extracted from a picture.
 message PicturePieChartData {
-  string kind = 1;
+  // Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+  // field 1 on the next breaking pass.
+  string kind = 1 [deprecated = true];
   string title = 2;
   repeated ChartSlice slices = 3;
   // The name of the series these slices belong to, as on
@@ -1535,7 +1567,9 @@ message ChartPoint {
 
 // PictureScatterChartData contains scatter chart data extracted from a picture.
 message PictureScatterChartData {
-  string kind = 1;
+  // Deprecated: the enclosing PictureAnnotation oneof types this arm; reserve
+  // field 1 on the next breaking pass.
+  string kind = 1 [deprecated = true];
   string title = 2;
   string x_axis_label = 3;
   string y_axis_label = 4;
@@ -2443,9 +2477,19 @@ message XmlDocumentMeta {
   optional string root_namespace = 2;
 }
 
+// IdentifierScheme names the closed identifier schemes on Identifier.
+enum IdentifierScheme {
+  IDENTIFIER_SCHEME_UNSPECIFIED = 0;
+  IDENTIFIER_SCHEME_DOI = 1;
+  IDENTIFIER_SCHEME_PMID = 2;
+  IDENTIFIER_SCHEME_ISSN = 3;
+  IDENTIFIER_SCHEME_PUBLISHER_ID = 4;
+}
+
 // Identifier is one source-scoped identifier.
 message Identifier {
-  // The identifier scheme (doi, pmid, issn, publisher-id).
+  // Raw identifier scheme spelling (doi, pmid, issn, publisher-id, or unknown);
+  // prefer `scheme` when set.
   string kind = 1;
   string value = 2;
   // The scope the source attaches (electronic vs print ISSN).
@@ -2454,6 +2498,8 @@ message Identifier {
   // dc:identifier), when it has one, so another field can name this
   // identifier.
   optional string id = 4;
+  // Typed identifier scheme when known; unset when unknown (`kind` holds raw).
+  optional IdentifierScheme scheme = 5;
 }
 
 // Classification is one classification code the source declares.
@@ -2848,12 +2894,20 @@ message OutlineEntry {
   optional FineRef target = 4;
 }
 
+// ChangeKind classifies a tracked revision record.
+enum ChangeKind {
+  CHANGE_KIND_UNSPECIFIED = 0;
+  CHANGE_KIND_INSERT = 1;
+  CHANGE_KIND_DELETE = 2;
+  CHANGE_KIND_FORMAT = 3;
+}
+
 // ChangeRecord is one tracked change the source records.
 message ChangeRecord {
   // Stable id within the document, as the source names it.
   string id = 1;
   // The change kind in the source's own vocabulary (insert, delete,
-  // format), lower-cased.
+  // format), lower-cased; prefer `kind_enum` when set.
   string kind = 2;
   string author = 3;
   // The change instant; the _raw twin keeps the source's spelling and is
@@ -2870,6 +2924,8 @@ message ChangeRecord {
   optional ChangeRecord successor = 8;
   // The author's comment on the change.
   optional string comment = 9;
+  // Typed change kind when known; unset when unknown (`kind` holds raw).
+  optional ChangeKind kind_enum = 10;
 }
 
 // NamedAnchor is one named position the source declares.
@@ -3062,13 +3118,20 @@ message GridSpan {
   GridCell end = 2;
 }
 
+// NamedRangeKind distinguishes spreadsheet named ranges from database ranges.
+enum NamedRangeKind {
+  NAMED_RANGE_KIND_UNSPECIFIED = 0;
+  NAMED_RANGE_KIND_NAMED = 1;
+  NAMED_RANGE_KIND_DATABASE = 2;
+}
+
 // NamedRange is one named or database range a spreadsheet declares.
 message NamedRange {
   string name = 1;
   GridSpan range = 2;
   bool has_headers = 3;
   bool has_totals = 4;
-  // named or database.
+  // named or database (raw string companion; prefer `kind_enum` when set).
   optional string kind = 5;
   // The defining expression when the range is a formula rather than a
   // rectangle; `range` stays unset then.
@@ -3084,6 +3147,8 @@ message NamedRange {
   bool hidden = 11;
   // True when a database range keeps an auto filter on its header row.
   bool auto_filter = 12;
+  // Typed range kind when known; unset when unknown (`kind` holds raw).
+  optional NamedRangeKind kind_enum = 13;
 }
 
 // PivotSpec is one pivot table definition.

@@ -91,6 +91,8 @@ message ModelProvenance {
   repeated string languages = 6;
   // Model or resource version when the artifact states one.
   optional string version = 7;
+  // Typed engine identifier when known; unset when unknown (`engine` holds raw).
+  optional AnalysisEngine engine_enum = 8;
 }
 
 // A named layer of typed annotations.

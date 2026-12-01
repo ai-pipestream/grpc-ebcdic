@@ -45,6 +45,22 @@ enum StemmerAlgorithm {
   STEMMER_ALGORITHM_HUNSPELL = 5;
 }
 
+// Runtime NLP engine that produced an annotation or model provenance entry.
+enum AnalysisEngine {
+  // Engine unspecified or not in the closed set; see `engine` for raw spelling.
+  ANALYSIS_ENGINE_UNSPECIFIED = 0;
+  // Apache OpenNLP Maximum Entropy / perceptron runtime.
+  ANALYSIS_ENGINE_OPENNLP_ME = 1;
+  // ONNX Runtime inference engine.
+  ANALYSIS_ENGINE_ONNX = 2;
+  // Rule-based detector or tokenizer.
+  ANALYSIS_ENGINE_RULES = 3;
+  // Dictionary / gazetteer lookup engine.
+  ANALYSIS_ENGINE_DICTIONARY = 4;
+  // UAX #29 rule-based tokenizer.
+  ANALYSIS_ENGINE_UAX29 = 5;
+}
+
 // Canonical 1:1 NLP document: text in, annotations out.
 // The sentences list provides the shared base linguistic analysis
 // (computed once even when multiple chunk+embed groups are requested).
@@ -252,6 +268,8 @@ message EntitySource {
   // NamedEntity's canonical span (providers may tokenize differently). Unset when it
   // matches the canonical span.
   optional AnnotationSpan annotation_span = 4;
+  // Typed engine identifier when known; unset when unknown (`engine` holds raw).
+  optional AnalysisEngine engine_enum = 5;
 }
 
 // Offset range for an annotation. The coordinate space is explicit so future
@@ -358,6 +376,8 @@ message ChunkSource {
   // This provider's own span for the chunk, when it differs from the enclosing ChunkSpan's
   // canonical span (providers may tokenize differently). Unset when it matches.
   optional AnnotationSpan annotation_span = 3;
+  // Typed engine identifier when known; unset when unknown (`engine` holds raw).
+  optional AnalysisEngine engine_enum = 4;
 }
 
 // A chunk produced by a chunking strategy. The strategy and the list of
@@ -461,6 +481,8 @@ message ParseTree {
   string parser_id = 3;
   // The engine/backend that served this parser (e.g. "opennlp-me").
   string engine = 4;
+  // Typed engine identifier when known; unset when unknown (`engine` holds raw).
+  optional AnalysisEngine engine_enum = 5;
 }
 
 // One node of a constituency parse. A nonterminal is a phrase (its label is a phrase tag such
@@ -1105,6 +1127,8 @@ message DependencyAnnotationList {
   string parser_id = 2;
   // Runtime engine that served the parser.
   string engine = 3;
+  // Typed engine identifier when known; unset when unknown (`engine` holds raw).
+  optional AnalysisEngine engine_enum = 4;
 }
 
 // One dependency arc anchored on its dependent token.
