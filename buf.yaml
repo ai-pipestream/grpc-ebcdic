@@ -26,3 +26,12 @@ lint:
 breaking:
   use:
     - FILE
+  ignore_only:
+    # TrackSource start_time and end_time became optional (DoclingDocument
+    # schema 1.13.0, gRParse #551). Same tags and wire type; the change of
+    # presence is accepted. The exact field-level gate lives with the owner
+    # copy in gRParse (scripts/buf-breaking-gate.py); this vendored copy is
+    # held byte-identical to it there, so here only the one rule is waived
+    # for this one file.
+    FIELD_SAME_CARDINALITY:
+      - proto/ai/pipestream/document/v1/document.proto
