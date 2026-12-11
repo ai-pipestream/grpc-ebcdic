@@ -2788,6 +2788,282 @@ message MediaMeta {
   optional double declared_duration_ms = 8;
   // The number of tokens the transcription model produced for this media.
   optional uint64 token_count = 9;
+  // What the audio models that ran beside the transcript made of the media.
+  // Each list holds one entry per model that ran, in the order the models
+  // first reported. An empty list means no model of that kind was asked
+  // for; a model that ran and found nothing still has its entry.
+  //
+  // The sound events (speech, music, an alarm) the media holds.
+  repeated SoundEventAnalysis sound_events = 10;
+  // A voice print for every stretch of the media.
+  repeated SpeakerEmbeddingAnalysis speaker_embeddings = 11;
+  // The language the media sounds like. A second reading beside the
+  // transcription model's own: it never sets or changes the language of
+  // the Document or of an item.
+  repeated SpokenLanguageAnalysis spoken_languages = 12;
+  // A general audio embedding for every stretch of the media.
+  repeated AudioEmbeddingAnalysis audio_embeddings = 13;
+  // A description in words of every stretch of the media. Not a transcript,
+  // and never part of the Document's text items.
+  repeated AudioCaptionAnalysis audio_captions = 14;
+}
+
+// SoundEventAnalysis is one audio event model's reading of a media: the
+// sound classes it heard, summed over the media and window by window.
+message SoundEventAnalysis {
+  // The collector that ran the model, and the model's id in `model`
+  // ("ced-base").
+  CollectorSource source = 1;
+  // How many windows the model tagged. `windows` holds as many entries; a
+  // reader that finds fewer has a document that lost some.
+  uint32 window_count = 2;
+  // Audio the windows cover, in milliseconds, summed over channels.
+  double tagged_duration_ms = 3;
+  // Every class reported in at least one window, highest max_score first.
+  // Empty when the model heard nothing it reports.
+  repeated SoundEventClass classes = 4;
+  // The tagged windows, in time order per channel. They tile the decoded
+  // audio with no gap and no overlap.
+  repeated SoundEventWindow windows = 5;
+}
+
+// SoundEventClass is one class of an audio event model over a whole media.
+message SoundEventClass {
+  // Index of the class in the model's label set (0 to 526 for the AudioSet
+  // classes). Stable for a model: it, not the label, is the key.
+  uint32 class_index = 1;
+  // The model's own name for the class: "Speech", "Dog", "Music".
+  string label = 2;
+  // Highest score the class reached in any window, in [0, 1].
+  float max_score = 3;
+  // The class's score averaged over every window, weighted by window
+  // length, in [0, 1]. Windows that did not report the class count too, so
+  // a sound heard once in a long recording has a low mean.
+  float mean_score = 4;
+  // Total length of the windows that reported the class, in milliseconds.
+  double reported_duration_ms = 5;
+  // Number of windows that reported the class.
+  uint32 reported_window_count = 6;
+}
+
+// SoundEventWindow is what an audio event model heard in one stretch of a
+// media.
+message SoundEventWindow {
+  // Zero-based window index, counted per channel.
+  uint32 index = 1;
+  // Where the window lies in the media. `track` and `speaker` stay unset.
+  TimeSpan time = 2;
+  // Zero-based source channel the window was decoded from; set only when
+  // the channels were read one by one instead of mixed down.
+  optional uint32 channel = 3;
+  // The classes heard in the window, highest score first. Empty when no
+  // class reached the requested score: the window was tagged and nothing
+  // was heard.
+  repeated SoundEventTag tags = 4;
+}
+
+// SoundEventTag is one class of an audio event model with its score for one
+// window.
+message SoundEventTag {
+  // Index of the class in the model's label set (SoundEventClass.class_index).
+  uint32 class_index = 1;
+  // The model's own name for the class.
+  string label = 2;
+  // The model's probability that the class is present in the window, in
+  // [0, 1]. Classes are scored independently and do not sum to 1.
+  float score = 3;
+}
+
+// SpeakerEmbeddingAnalysis is one speaker embedding model's voice prints
+// for a media: a vector per window that is close for two stretches of one
+// voice and far for two voices. The model embeds whatever a window holds,
+// music and silence included.
+message SpeakerEmbeddingAnalysis {
+  // The collector that ran the model, and the model's id in `model`
+  // ("ecapa-voxceleb").
+  CollectorSource source = 1;
+  // How many windows the model embedded. `windows` holds as many entries; a
+  // reader that finds fewer has a document that lost some.
+  uint32 window_count = 2;
+  // Number of values in each embedding (192 for ECAPA).
+  uint32 dimensions = 3;
+  // Audio the windows were cut from, in milliseconds, summed over channels.
+  // Overlapping windows do not count their overlap twice.
+  double embedded_duration_ms = 4;
+  // Distance between the starts of two consecutive windows, in
+  // milliseconds. Less than a window's length means the windows overlap.
+  uint32 hop_ms = 5;
+  // The embedded windows, in time order per channel. The values are the
+  // model's own output, not scaled to unit length: two embeddings of one
+  // model compare by cosine similarity, and embeddings of different models
+  // do not compare.
+  repeated MediaEmbeddingWindow windows = 6;
+}
+
+// AudioEmbeddingAnalysis is one general audio embedding model's vectors for
+// a media: a vector per window that is close for two stretches that sound
+// alike, whatever they hold.
+message AudioEmbeddingAnalysis {
+  // The collector that ran the model, and the model's id in `model`
+  // ("clap-htsat-unfused").
+  CollectorSource source = 1;
+  // How many windows the model embedded. `windows` holds as many entries; a
+  // reader that finds fewer has a document that lost some.
+  uint32 window_count = 2;
+  // Number of values in each embedding (512 for CLAP).
+  uint32 dimensions = 3;
+  // Audio the windows were cut from, in milliseconds, summed over channels.
+  // Overlapping windows do not count their overlap twice.
+  double embedded_duration_ms = 4;
+  // Distance between the starts of two consecutive windows, in
+  // milliseconds. Less than a window's length means the windows overlap.
+  uint32 hop_ms = 5;
+  // The sample rate the audio was decoded at for the model, in Hz (48000
+  // for CLAP). When MediaMeta.sample_rate_hz is lower, the model heard
+  // nothing above half the media's own rate.
+  uint32 sample_rate_hz = 6;
+  // The embedded windows, in time order per channel. The values have unit
+  // length, so the dot product of two embeddings of one model is their
+  // cosine similarity; embeddings of different models do not compare.
+  repeated MediaEmbeddingWindow windows = 7;
+}
+
+// MediaEmbeddingWindow is the embedding of one stretch of a media. What the
+// values mean, and how two of them compare, is the owning analysis's to
+// say.
+message MediaEmbeddingWindow {
+  // Zero-based window index, counted per channel.
+  uint32 index = 1;
+  // Where the window lies in the media. `track` and `speaker` stay unset.
+  TimeSpan time = 2;
+  // Zero-based source channel the window was decoded from; set only when
+  // the channels were read one by one instead of mixed down.
+  optional uint32 channel = 3;
+  // The embedding, as many values as the owning analysis's `dimensions`.
+  repeated float values = 4;
+}
+
+// AudioCaptionAnalysis is one audio caption model's descriptions of a media:
+// a text per window, written by a model that heard that window and nothing
+// else. The text is the model's own and is not checked against anything. It
+// can be wrong about what it hears, and it is not a transcript: a model may
+// quote what is said, paraphrase it or only say that someone speaks.
+message AudioCaptionAnalysis {
+  // The collector that ran the model, and the model's id in `model`
+  // ("qwen3-omni-captioner").
+  CollectorSource source = 1;
+  // How many windows the model described. `windows` holds as many entries;
+  // a reader that finds fewer has a document that lost some.
+  uint32 window_count = 2;
+  // Audio the captions describe, in milliseconds, summed over channels. It
+  // can be less than the media's duration: a last stretch too short to
+  // describe has no caption.
+  double captioned_duration_ms = 3;
+  // Length of the stretch one caption describes, in milliseconds.
+  uint32 window_ms = 4;
+  // The most tokens one caption could run to.
+  uint32 max_tokens = 5;
+  // Tokens the model wrote over all captions.
+  uint64 generated_tokens = 6;
+  // Captions that stopped at max_tokens (AudioCaptionWindow.truncated).
+  uint32 truncated_count = 7;
+  // The described windows, in time order per channel. They tile the audio.
+  repeated AudioCaptionWindow windows = 8;
+}
+
+// AudioCaptionWindow is an audio caption model's description of one stretch
+// of a media.
+message AudioCaptionWindow {
+  // Zero-based window index, counted per channel.
+  uint32 index = 1;
+  // Where the window lies in the media. `track` and `speaker` stay unset.
+  TimeSpan time = 2;
+  // Zero-based source channel the window was decoded from; set only when
+  // the channels were read one by one instead of mixed down.
+  optional uint32 channel = 3;
+  // The description. Empty when the model wrote nothing.
+  string text = 4;
+  // Tokens the stretch of audio took in the model's context.
+  uint32 prompt_tokens = 5;
+  // Tokens the model wrote.
+  uint32 generated_tokens = 6;
+  // True when the model was still writing at the analysis's max_tokens:
+  // `text` stops mid-thought.
+  bool truncated = 7;
+}
+
+// SpokenLanguageAnalysis is one spoken language model's reading of a media,
+// from the sound alone: summed over the media and window by window. The
+// model scores whatever a window holds, music and silence included, and a
+// single window is often wrong; `languages` is the steadier reading.
+message SpokenLanguageAnalysis {
+  // The collector that ran the model, and the model's id in `model`
+  // ("voxlingua107-ecapa").
+  CollectorSource source = 1;
+  // How many windows the model scored. `windows` holds as many entries; a
+  // reader that finds fewer has a document that lost some.
+  uint32 window_count = 2;
+  // Audio the windows were cut from, in milliseconds, summed over channels.
+  // Overlapping windows do not count their overlap twice.
+  double scored_duration_ms = 3;
+  // Every language reported in at least one window, highest mean_score
+  // first. The first entry is the media's most likely language by this
+  // model. Empty when there was no audio.
+  repeated SpokenLanguage languages = 4;
+  // The scored windows, in time order per channel.
+  repeated SpokenLanguageWindow windows = 5;
+}
+
+// SpokenLanguage is one language of a spoken language model over a whole
+// media.
+message SpokenLanguage {
+  // Index of the language in the model's label set (0 to 106 for
+  // VoxLingua107). Stable for a model.
+  uint32 class_index = 1;
+  // The model's own code for the language, as its publisher wrote it and
+  // never rewritten: mostly ISO 639-1 ("en", "zh"), with three-letter codes
+  // and older spellings ("iw" for Hebrew) where the publisher has them. Not
+  // always the code a transcript item's language uses.
+  string language = 2;
+  // The model's own name for the language: "English".
+  string name = 3;
+  // The language's probability averaged over every window, each window
+  // counting the same, in [0, 1]. Windows that did not report the language
+  // count too.
+  float mean_score = 4;
+  // Highest probability the language reached in any window, in [0, 1].
+  float max_score = 5;
+  // Number of windows in which this was the most probable language.
+  uint32 top_window_count = 6;
+}
+
+// SpokenLanguageWindow is the languages one stretch of a media sounds like.
+message SpokenLanguageWindow {
+  // Zero-based window index, counted per channel.
+  uint32 index = 1;
+  // Where the window lies in the media. `track` and `speaker` stay unset.
+  TimeSpan time = 2;
+  // Zero-based source channel the window was decoded from; set only when
+  // the channels were read one by one instead of mixed down.
+  optional uint32 channel = 3;
+  // The most probable languages, most probable first.
+  repeated SpokenLanguageScore scores = 4;
+}
+
+// SpokenLanguageScore is one language of a spoken language model with its
+// probability for one window.
+message SpokenLanguageScore {
+  // Index of the language in the model's label set
+  // (SpokenLanguage.class_index).
+  uint32 class_index = 1;
+  // The model's own code for the language (see SpokenLanguage.language).
+  string language = 2;
+  // The model's own name for the language.
+  string name = 3;
+  // The model's probability that the window is in this language, in
+  // [0, 1]. The languages are exclusive: over all of a model's languages
+  // the probabilities of a window sum to 1.
+  float score = 4;
 }
 
 // GenerationSource attributes model-generated content to its generation.
