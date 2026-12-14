@@ -3088,7 +3088,7 @@ message GenerationSource {
   VlmStopReason stop_reason = 8;
 }
 
-// VlmStopReason mirrors docling's VlmStopReason (docling 2.140): why a VLM
+// VlmStopReason mirrors docling's VlmStopReason (docling 2.159): why a VLM
 // generation ended. Upstream's "unspecified" member is the zero value.
 enum VlmStopReason {
   VLM_STOP_REASON_UNSPECIFIED = 0;
@@ -3104,6 +3104,12 @@ enum VlmStopReason {
   VLM_STOP_REASON_CONTENT_FILTERED = 4;
   // The inference call failed and produced no output ("inference_error").
   VLM_STOP_REASON_INFERENCE_ERROR = 5;
+  // The engine stopped the generation because the output kept repeating
+  // ("repetition"; vLLM finish_reason "repetition", docling #5621). The
+  // content is incomplete, so the page is a partial success. Distinct from
+  // GenerationTruncation.REPETITION, which flags a repetition this side
+  // cancelled while streaming.
+  VLM_STOP_REASON_REPETITION = 6;
 }
 
 // GenerationTruncation names why a model generation was cut short.
