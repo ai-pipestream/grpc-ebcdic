@@ -310,6 +310,10 @@ enum WarningCode {
   // or returned an error), so there is no model output for the page at
   // all. The page has no items from that service.
   WARNING_CODE_PAGE_MODEL_CALL_FAILED = 38;
+  // A model service refused page_no for the size of its render: the page
+  // image was over the service's per-page byte cap, so it was never sent
+  // to the model. The page has no items from that service.
+  WARNING_CODE_PAGE_TOO_LARGE = 39;
 
   // -- Items -----------------------------------------------------------
 
