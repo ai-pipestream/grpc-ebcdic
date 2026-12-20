@@ -574,6 +574,26 @@ message GroupItem {
   // Slide attributes when this group is a presentation slide (extension
   // beyond the upstream dialect).
   optional SlideMeta slide = 12;
+  // The structured macro this group stands for, with the parameters the
+  // source wrote on it, stamped once on the macro's group (extension
+  // beyond the upstream dialect).
+  optional MacroContext macro = 13;
+}
+
+// MacroParameter is one named parameter of a structured macro. The value
+// is the parameter's character data, or the resource the parameter names
+// when it holds a pointer rather than text.
+message MacroParameter {
+  string name = 1;
+  string value = 2;
+}
+
+// MacroContext is a structured macro's identity and parameters. It lives
+// on the group that wraps the macro's body so the facts are stated once
+// rather than copied onto every item the body produced.
+message MacroContext {
+  string macro = 1;
+  repeated MacroParameter parameters = 2;
 }
 
 // RefItem is a JSON Pointer reference to another item in the document.
