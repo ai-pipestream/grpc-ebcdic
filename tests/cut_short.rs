@@ -165,6 +165,5 @@ fn rows_dropped_from_a_table_are_a_warning_about_that_table() {
 #[test]
 fn a_whole_document_has_no_warnings() {
     let (status, document) = parse("HHC01I02", 1, 0, fold());
-    assert!(status.warnings.is_empty());
-    assert!(document.warnings.is_empty());
+    assert_eq!((status.warnings, document.warnings), (vec![], vec![]));
 }
