@@ -119,11 +119,12 @@ jobs:
         env:
           SERVICE_DIGEST: ${{ steps.service.outputs.digest }}
           VIEWER_DIGEST: ${{ steps.viewer.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           mkdir "$RUNNER_TEMP/digests"
-          printf '%s' "$SERVICE_DIGEST" > "$RUNNER_TEMP/digests/service-${{ matrix.arch }}"
-          printf '%s' "$VIEWER_DIGEST" > "$RUNNER_TEMP/digests/viewer-${{ matrix.arch }}"
+          printf '%s' "$SERVICE_DIGEST" > "$RUNNER_TEMP/digests/service-$ARCH"
+          printf '%s' "$VIEWER_DIGEST" > "$RUNNER_TEMP/digests/viewer-$ARCH"
       - name: Hand the digests to the publish job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
