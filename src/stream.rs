@@ -99,13 +99,12 @@ impl RecordStream {
 
     /// Append a chunk of input.
     ///
-    /// Once `max_records` has been reached the bytes are counted and dropped
-    /// rather than buffered: the parse is over, and holding the rest of a
-    /// ten-gigabyte extract to report a byte count would be absurd.
+    /// Once `max_records` has been reached the bytes are only counted: the
+    /// parse is over, and holding the rest of a ten-gigabyte extract to report
+    /// a byte count would be absurd. `buffer_base` stays where decoding ended.
     pub fn push(&mut self, chunk: &[u8]) {
         self.received += chunk.len() as u64;
         if self.truncated {
-            self.buffer_base = self.received;
             self.buffer.clear();
             self.start = 0;
             return;
@@ -238,7 +237,6 @@ impl RecordStream {
         *self.rows_per_type.entry(record_type).or_default() += 1;
         if self.options.max_records != 0 && self.records_kept >= self.options.max_records {
             self.truncated = true;
-            self.buffer_base = self.received;
             self.buffer.clear();
             self.start = 0;
         }
@@ -365,7 +363,8 @@ impl RecordStream {
             records_kept: self.records_kept,
             bytes_received: self.received,
             bytes_consumed: self.buffer_base,
-            trailing_bytes: leftover,
+            // Bytes that `max_records` left undecoded are not a remainder.
+            trailing_bytes: if self.truncated { 0 } else { leftover },
             truncated: self.truncated,
             warnings,
             rows_per_record_type: self

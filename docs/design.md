@@ -106,6 +106,7 @@ siblings of those headings rather than children. Everything hangs off
 | `TableColumnSchema.conditions` | one `ValueCondition` per level-88 name; one `ValueRange` per literal, `low` alone for a bare `VALUE`, `low` and `high` for a `THRU`, several ranges for several literals, all keeping the copybook's own literals |
 | `TableData.record_layout` | the code page, the schema's record length, the header, footer and prefix byte trims, and the rows the cap dropped, as typed numbers |
 | `TableData.row_prov` | one entry per grid row carrying the record's `ByteSpan` in the input; the header row's entry carries no location, because the header came from the copybook and not from the input |
+| `Document.warnings` | the trailer's warnings, in its order: `MAX_RECORDS_REACHED` and `DOCUMENT_ROWS_TRUNCATED` as `SOURCE_CONTENT_TRUNCATED`, the other two as `SOURCE_INPUT_INCOMPLETE`; `bytes_kept` and `bytes_total` are how far decoding came and the length of the input, `item_ref` is the table that lost rows |
 | `table.meta.custom_fields` | `ebcdic.schema` and `ebcdic.selector` (when the layout has one), plus `ebcdic.record_length`, `ebcdic.rows` and `ebcdic.rows_truncated` (only when rows were dropped) as duplicates of the typed fields, kept for one release |
 | `CollectorSource` on every item | `collector = "ebcdic"`, `model` = the layout form (`proto` / `json` / `copybook`), `version` = the server's crate version |
 
