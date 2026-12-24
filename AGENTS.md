@@ -65,8 +65,9 @@ working server in this repo first.
 - Dependency bumps keep the rule that gRParse's `AGENTS.md` gives for them.
 - A pull request that breaks `develop` is reverted there, and the rest goes on
   without it.
-- Only an urgent fix goes straight into main. It gets the whole CI and the same
-  reviews, and main is merged back into `develop` afterwards.
+- Only an urgent fix goes straight into main, as a pull request of its own and
+  never as a push. It gets the whole CI and the same reviews, and main is
+  merged back into `develop` afterwards.
 - A reviewer may fix a draft, and says so in a comment on it before starting.
 - A `BLOCK` means a problem in the code, and the reviewer names it: the file
   and the behaviour that is wrong. CI that has not finished, a reviewer

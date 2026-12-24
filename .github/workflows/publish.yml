@@ -14,7 +14,8 @@ name: Publish Images
 # takes several times as long under emulation. Both images are pushed
 # by digest there, which gives them no name. Only when both platforms are
 # built, and the tests in the service's build passed on both, does the
-# `publish` job name them, so a failure leaves the old images in place.
+# `publish` job name them, so a failure leaves the old images in place. A run
+# that is overtaken by newer code on main leaves :latest to that code's run.
 on:
   push:
     branches: [main]
@@ -137,6 +138,7 @@ jobs:
     needs: [changes, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Collect the digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -151,18 +153,26 @@ jobs:
           registry: docker.io
           username: ${{ secrets.DOCKER_USER }}
           password: ${{ secrets.DOCKER_TOKEN }}
+      - name: Look for newer code on main
+        id: newer
+        env:
+          MAIN: main
+        run: scripts/ci-plan.sh latest >> "$GITHUB_OUTPUT"
       - name: Name the images
         env:
           VERSION: ${{ needs.changes.outputs.version }}
+          LATEST: ${{ steps.newer.outputs.latest }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/digests"
           name() { # REPOSITORY IMAGE
-            tags=(--tag "$1:latest")
-            if [ -n "$VERSION" ]; then tags+=(--tag "$1:$VERSION"); fi
-            docker buildx imagetools create "${tags[@]}" \
+            tags=()
+            if [ "$LATEST" = true ]; then tags+=("$1:latest"); fi
+            if [ -n "$VERSION" ]; then tags+=("$1:$VERSION"); fi
+            if [ ${#tags[@]} = 0 ]; then echo "$1: left to the newer run"; return; fi
+            docker buildx imagetools create "${tags[@]/#/--tag=}" \
               "$1@$(cat "$2-amd64")" "$1@$(cat "$2-arm64")"
-            docker buildx imagetools inspect --raw "$1:latest" | jq --exit-status \
+            docker buildx imagetools inspect --raw "${tags[0]}" | jq --exit-status \
               '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]'
           }
           name "$SERVICE" service

@@ -29,13 +29,18 @@
 #   scripts/ci-plan.sh image BASE   prints only image=, for publish.yml: whether
 #                                   anything but documentation changed since
 #                                   the commit BASE
+#   MAIN=main scripts/ci-plan.sh latest
+#                                   prints only latest=, for publish.yml: false
+#                                   when MAIN has newer code than HEAD, whose
+#                                   own run names the image, so that a slow run
+#                                   does not put an old image back
 set -euo pipefail
 
 none=0000000000000000000000000000000000000000 # What GitHub sends for a new branch.
 
-# Whether something other than documentation differs between commit $1 and HEAD.
+# Whether something other than documentation differs between commit $1 and $2.
 code_since() {
-  local base=$1 all other
+  local base=$1 head=${2:-HEAD} all other
   if [ -z "$base" ] || [ "$base" = "$none" ]; then
     echo "no commit to compare with" >&2
     return 0
@@ -45,14 +50,25 @@ code_since() {
     return 0
   fi
   # --no-renames, so that a file moved into docs/ still counts where it was.
-  all=$(git diff --no-renames --name-only "$base" HEAD)
-  other=$(git diff --no-renames --name-only "$base" HEAD -- . ':(exclude,glob)*.md' ':(exclude)docs')
+  all=$(git diff --no-renames --name-only "$base" "$head")
+  other=$(git diff --no-renames --name-only "$base" "$head" -- . ':(exclude,glob)*.md' ':(exclude)docs')
   printf '%s\n' "changed:" "${all:-nothing}" >&2
   [ -z "$all" ] || [ -n "$other" ]
 }
 
 if [ "${1:-}" = image ]; then
   if code_since "${2:-}"; then echo image=true; else echo image=false; fi
+  exit 0
+fi
+
+if [ "${1:-}" = latest ]; then
+  git fetch --quiet --depth=1 origin "refs/heads/${MAIN:?}"
+  tip=$(git rev-parse FETCH_HEAD)
+  if [ "$tip" != "$(git rev-parse HEAD)" ] && code_since HEAD "$tip"; then
+    echo latest=false
+  else
+    echo latest=true
+  fi
   exit 0
 fi
 

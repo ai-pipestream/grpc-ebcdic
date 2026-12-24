@@ -119,4 +119,31 @@ image "$first" true "a Markdown file further down"
 branch moved; git checkout --quiet moved; git mv src/lib.rs docs/lib.rs; git commit --quiet --message moved
 image "$first" true "code moved into docs"
 
+# latest WANT NAME, with HEAD as it is and main as it is at the origin.
+latest() {
+  local got
+  got=$(MAIN=main bash "$plan" latest 2>/dev/null) || got="exit $?"
+  if [ "$got" != "$1" ]; then
+    echo "FAIL: latest, $2: want $1, got $got" >&2
+    failed=1
+  fi
+}
+# The commits by name first: what is fetched cuts main's history off.
+old=$(git rev-parse main)
+text=$(commit main README.md)
+git push --quiet origin main
+git checkout --quiet "$text"
+latest latest=true "the tip of main"
+git checkout --quiet "$old"
+latest latest=true "only documentation is newer"
+code=$(commit main src/lib.rs)
+commit main README.md > /dev/null
+git push --quiet origin main
+git checkout --quiet "$code"
+latest latest=true "the newest code"
+git checkout --quiet "$text"
+latest latest=false "newer code on main"
+git remote set-url origin "$dir/gone"
+latest "exit 128" "main cannot be read"
+
 exit "$failed"
