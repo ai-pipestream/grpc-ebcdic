@@ -47,3 +47,15 @@ a fast-forward-only sync job copies commits across. Never force-push. See
 
 gRParse wiring (`COLLECTOR_*` enum, endpoint env) is a **follow-up**. Ship a
 working server in this repo first.
+
+## Reviews and merges
+
+- A `BLOCK` means a problem in the code, and the reviewer names it: the file
+  and the behaviour that is wrong. CI that has not finished, a reviewer
+  standing aside or recusing, and a conflict with main are not a `BLOCK`.
+- Open pull requests are brought together on the `develop` branch to integrate
+  and test them. `develop` reaches main only through the approval gate.
+- Reviews stay on each pull request, not on the `develop` branch.
+- No script checks the approval gate in this repository yet. It is met when
+  every pull request on `develop` has two reviews with a `PASS` at its head,
+  posted by different reviewers, and its checks are green.
