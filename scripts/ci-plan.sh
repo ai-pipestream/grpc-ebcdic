@@ -5,7 +5,8 @@
 # The tests and the images run where changes come together, on `develop`, and
 # not again for each pull request on its way there:
 #
-#   a push to develop                     tests, image
+#   a push to develop                     tests, image; nothing when it only
+#                                         brings develop to main's own commit
 #   a pull request into develop           compile
 #   a draft                               compile
 #   a pull request straight into main     tests, image
@@ -84,18 +85,24 @@ case "$EVENT" in
         base=${BEFORE:-}
       fi
     else
-      full
       base=$(git ls-remote origin "refs/heads/$MAIN" | cut -f1)
+      if [ "$base" = "$(git rev-parse HEAD)" ]; then
+        echo "this is $MAIN's own commit, tested on its way there" >&2
+      else
+        full
+      fi
     fi
     ;;
   pull_request)
-    : "${DRAFT:?}" "${BASE_REF:?}" "${BASE_SHA:?}" "${HEAD_REF:?}" "${SAME_REPO:?}"
+    : "${DRAFT:?}" "${BASE_REF:?}" "${BASE_SHA:?}" "${HEAD_REF:?}" "${HEAD_SHA:?}" "${SAME_REPO:?}"
     base=$BASE_SHA
     if [ "$DRAFT" = true ] || [ "$BASE_REF" != "$MAIN" ]; then
       compile=true
-    # HEAD is the pull request merged into main, and its second parent the
-    # commit that was pushed.
-    elif [ "$HEAD_REF" = develop ] && [ "$SAME_REPO" = true ] && git diff --quiet HEAD^2 HEAD; then
+    # On GitHub HEAD is the pull request merged into main, and its second
+    # parent the commit that was pushed. Where it is that commit itself,
+    # nothing is known about main.
+    elif [ "$HEAD_REF" = develop ] && [ "$SAME_REPO" = true ] &&
+      [ "$(git rev-parse --quiet --verify HEAD^2)" = "$HEAD_SHA" ] && git diff --quiet HEAD^2 HEAD; then
       echo "develop's own run has tested these files" >&2
     else
       full

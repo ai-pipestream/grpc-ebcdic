@@ -60,8 +60,9 @@ working server in this repo first.
 - The merged version on `develop` gets two to three review passes, by how
   complex it is, from different reviewers who did not write it. They are posted
   on the pull request from `develop` to main. It is merged with two `PASS`
-  verdicts at its head, no unresolved `BLOCK`, and green checks. Then `develop`
-  is brought up to main.
+  verdicts at its head, no unresolved `BLOCK`, and green checks. If main has
+  something that `develop` lacks, it is merged into `develop` first. Afterwards
+  `develop` is brought up to main.
 - Dependency bumps keep the rule that gRParse's `AGENTS.md` gives for them.
 - A pull request that breaks `develop` is reverted there, and the rest goes on
   without it.

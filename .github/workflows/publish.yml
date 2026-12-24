@@ -40,6 +40,9 @@ jobs:
   changes:
     if: ${{ github.server_url == 'https://github.com' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # To find the last run that published.
     outputs:
       image: ${{ steps.changes.outputs.image }}
       version: ${{ steps.version.outputs.version }}
@@ -48,8 +51,16 @@ jobs:
       - name: Look for changes that are not documentation
         id: changes
         env:
-          BASE: ${{ github.ref_type == 'branch' && github.event.before || '' }}
-        run: scripts/ci-plan.sh image "$BASE" >> "$GITHUB_OUTPUT"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base=
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = branch ]; then
+            # Not the push before this one: its own run may have failed.
+            base=$(gh run list --workflow publish.yml --event push --branch "$GITHUB_REF_NAME" \
+              --status success --limit 1 --json headSha --jq '.[].headSha')
+          fi
+          scripts/ci-plan.sh image "$base" >> "$GITHUB_OUTPUT"
       - name: Resolve the version
         id: version
         shell: bash
