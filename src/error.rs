@@ -93,10 +93,13 @@ impl From<ParseError> for tonic::Status {
 }
 
 impl From<crate::codec::CodecError> for ParseError {
-    /// Both codec failures are the caller's: an encoding this build does not
-    /// carry, and a byte the chosen code page does not assign. Neither is a
-    /// server fault and neither is recoverable by retrying.
+    /// All are the caller's: a name that is no EBCDIC code page, one that this
+    /// build does not carry, and a byte the chosen code page does not assign.
+    /// None is a server fault and none is recoverable by retrying.
     fn from(error: crate::codec::CodecError) -> Self {
-        Self::Invalid(error.to_string())
+        match error {
+            crate::codec::CodecError::NotCarried { .. } => Self::unsupported(error),
+            _ => Self::invalid(error),
+        }
     }
 }

@@ -207,7 +207,9 @@ what is behind it:
   scaled decimal is not generally representable in binary; the number is for
   the consumer who has to compute rather than display.
 - `row_prov` is one `ProvenanceItem` per grid row carrying the record's
-  `ByteSpan` in the input, which is the only location a record has. The first
+  `ByteSpan` in the input, which is the only location a record has, and its
+  number among all records kept from the input (`record_index`), which the
+  rows alone do not tell once a table lost some or the types are mixed. The first
   entry belongs to the header row, which was built from the copybook rather
   than read from the input, and so carries no location at all.
 
@@ -402,33 +404,45 @@ rather than buffering the file.
 
 ## Code pages
 
-This build carries `cp037` (US/Canada, the default), `cp273`, `cp424`, `cp500`
-(international), `cp875`, `cp1026`, and `cp1140` (cp037 with the euro at
-`0x9f`). Names resolve through the usual aliases (`IBM-037`, `037`,
-`ebcdic-cp-us`, and friends). An unknown name is `INVALID_ARGUMENT` and lists
-what is available.
+| Region | Code page | With the euro |
+|---|---|---|
+| US and Canada (the default) | `cp037` | `cp1140` |
+| International | `cp500` | `cp1148` |
+| Latin-1 Open Systems, z/OS UNIX | `cp1047` | |
+| Germany and Austria | `cp273` | `cp1141` |
+| Denmark and Norway | `cp277` | `cp1142` |
+| Finland and Sweden | `cp278` | `cp1143` |
+| Italy | `cp280` | `cp1144` |
+| Spain and Latin America | `cp284` | `cp1145` |
+| United Kingdom | `cp285` | `cp1146` |
+| France | `cp297` | `cp1147` |
+| Iceland | `cp871` | `cp1149` |
+| Latin-2, Central Europe | `cp870` | `cp1153` |
+| Cyrillic | `cp1025` | `cp1154` |
+| Ukraine | `cp1123` | `cp1158` |
+| Baltic | `cp1112` | `cp1156` |
+| Estonia | `cp1122` | `cp1157` |
+| Turkish | `cp1026` | `cp1155` |
+| Thai | `cp838` | `cp1160` |
+| Greek | `cp875` | |
+| Hebrew | `cp424` | |
 
-The tables in `src/codepages.rs` are generated from the Python standard library
-codecs of the same name, so decoding matches the reference Python codecs byte
-for byte. Decoding is strict: a byte the code page leaves unassigned is an
-error, not a U+FFFD, because silently substituting a replacement character into
-an account number is worse than refusing the record. Regenerate the tables
-with:
+Names resolve through the usual aliases (`IBM-037`, `037`, `IBM01141`,
+`ebcdic-cp-us`, and friends). A name that is no EBCDIC code page is
+`INVALID_ARGUMENT` and lists what is available. An EBCDIC page that this build
+does not carry is `UNIMPLEMENTED`: the ones that ICU, glibc or Java know, such as
+the double-byte `cp939`, and any other name with `ebcdic` in it.
+
+The tables in `src/codepages.rs` are generated. `cp037`, `cp273`, `cp424`,
+`cp500`, `cp875`, `cp1026` and `cp1140` come from the Python codecs of the same
+name, so decoding matches the reference Python codecs byte for byte; the others
+come from the mapping files that IBM gave to ICU. Decoding is strict: a byte the
+code page leaves unassigned is an error, not a U+FFFD, because silently
+substituting a replacement character into an account number is worse than
+refusing the record. Generate the tables again with:
 
 ```bash
-python3 - <<'EOF' > /tmp/tables.rs
-for name in ["cp037", "cp273", "cp424", "cp500", "cp875", "cp1026", "cp1140"]:
-    row = []
-    for b in range(256):
-        try:
-            row.append(ord(bytes([b]).decode(name)))
-        except UnicodeDecodeError:
-            row.append(0xFFFF)
-    print(f"pub(crate) static {name.upper()}: [u16; 256] = [")
-    for i in range(0, 256, 16):
-        print("    " + " ".join(f"0x{v:04x}," for v in row[i : i + 16]))
-    print("];\n")
-EOF
+scripts/generate-codepages.py > src/codepages.rs && rustfmt src/codepages.rs
 ```
 
 `cp037` and `cp500` disagree about seven punctuation marks (`0x4a`, `0x4f`,
