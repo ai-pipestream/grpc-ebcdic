@@ -73,14 +73,16 @@
 //!   is not. The fold holds every row it folds, so it caps the rows per schema
 //!   at [`DEFAULT_ROW_CAP`], caps the estimated size of the whole Document at
 //!   [`DEFAULT_BYTE_CAP`] across every schema, and reports what it dropped
-//!   through the parse's own warning channel rather than quietly shortening a
-//!   table. The byte cap is what bounds a wide layout: a row cap alone lets a
+//!   through the parse's own warning channel, which `Document.warnings`
+//!   repeats, and never quietly shortens a table. The byte cap is what bounds a wide layout: a row cap alone lets a
 //!   thousand one-byte columns turn 100 MB of input into a 4 GB Document.
 //! - **Merge-safe.** The coordinator merges fragments additively and renumbers
 //!   refs, so the fragment must be self-contained: dense local numbering, every
 //!   `self_ref` unique, every parent/child link symmetric, no reference to
 //!   anything this fold did not create. [`integrity_errors`] checks exactly
 //!   that and every fold test runs it.
+
+mod warnings;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -205,6 +207,8 @@ pub struct DocumentFold {
     description: String,
     /// Whether the opening `layout_info` has been folded.
     started: bool,
+    /// The trailer, whose warnings become the Document's.
+    status: pb::ParseStatus,
 }
 
 impl DocumentFold {
@@ -241,6 +245,7 @@ impl DocumentFold {
             index_by_schema: BTreeMap::new(),
             description: String::new(),
             started: false,
+            status: pb::ParseStatus::default(),
         }
     }
 
@@ -271,16 +276,11 @@ impl DocumentFold {
         match event {
             pb::parse_ebcdic_response::Event::LayoutInfo(info) => self.begin(info),
             pb::parse_ebcdic_response::Event::Record(row) => self.row(row),
-            // Neither of these changes the Document. The trailer is counts of
-            // the *parse*, while a table's `ebcdic.rows` is the count of what
-            // is actually in front of the reader, so folding the trailer's
-            // numbers in would state the same thing twice and sometimes
-            // disagree with itself; it is folded only because it is the last
-            // event, which is the fold's cue that nothing else is coming. The
-            // document event is the fold's own output and it never sees it:
-            // the server builds it after taking the fold apart.
-            pb::parse_ebcdic_response::Event::Status(_)
-            | pb::parse_ebcdic_response::Event::Document(_) => {}
+            // Only its warnings change the Document. Its counts are those of
+            // the parse, and the Document states its own, table by table.
+            pb::parse_ebcdic_response::Event::Status(status) => self.status = status.clone(),
+            // The fold's own output, which it never sees.
+            pb::parse_ebcdic_response::Event::Document(_) => {}
         }
     }
 
@@ -343,6 +343,8 @@ impl DocumentFold {
             }
             self.add_table(state);
         }
+        self.document.warnings =
+            warnings::collector_warnings(&self.status, &self.collector(), &self.document.tables);
         self.document
     }
 
@@ -626,19 +628,17 @@ impl DocumentFold {
     /// The attribution stamped on every item this fold creates.
     fn collector_source(&self) -> doc::SourceType {
         doc::SourceType {
-            source: Some(doc::source_type::Source::Collector(doc::CollectorSource {
-                collector: COLLECTOR.to_string(),
-                model: self.model.clone(),
-                version: Some(self.version.clone()),
-                // Omitted on purpose: a copybook is a declaration and this
-                // mapping is deterministic, so a confidence would be noise,
-                // and an uncalibrated signal behind a confidence that does not
-                // exist would be noise about noise.
-                confidence: None,
-                raw_score: None,
-                raw_score_kind: None,
-                raw_score_samples: None,
-            })),
+            source: Some(doc::source_type::Source::Collector(self.collector())),
+        }
+    }
+
+    /// This collector. The mapping is deterministic, so it has no confidence.
+    fn collector(&self) -> doc::CollectorSource {
+        doc::CollectorSource {
+            collector: COLLECTOR.to_string(),
+            model: self.model.clone(),
+            version: Some(self.version.clone()),
+            ..Default::default()
         }
     }
 }

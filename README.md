@@ -256,7 +256,12 @@ layout. Rows past either cap are counted, not folded, and the trailer carries a
 `WARNING_CODE_DOCUMENT_ROWS_TRUNCATED` warning naming the schema, the dropped
 count, and the byte offset of the first dropped record, with the same count in
 that table's `data.record_layout.rows_truncated`. Nothing is capped
-silently. A caller who wants a whole Document sets `max_records` below the cap;
+silently. `Document.warnings` repeats all of the trailer's warnings under the
+codes every collector shares, so a Document that `max_records` cut short, or
+whose input ended inside a record, still says so once it is stored away from
+its stream: `WARNING_CODE_SOURCE_CONTENT_TRUNCATED` with the bytes read and the
+bytes there were, or with the table that lost rows, and
+`WARNING_CODE_SOURCE_INPUT_INCOMPLETE`. A caller who wants a whole Document sets `max_records` below the cap;
 a caller who wants every row reads the `record` events, which are never capped.
 
 `document_fold::integrity_errors` checks that the fragment is safe for the
