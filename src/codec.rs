@@ -3,98 +3,74 @@
 //! EBCDIC code pages: byte-to-Unicode decoding, and the reverse map the tests
 //! and the worked README example use to author record bytes.
 //!
-//! There is no `encoding_rs` support for EBCDIC — it implements the encodings
-//! the WHATWG spec lists, and none of them are EBCDIC — so the tables in
-//! `src/codepages.rs` are the whole implementation. They are lifted from the
-//! Python standard library codecs of the same name, which is what Docling's
-//! `EbcdicDocumentBackend` decodes with, so the two agree byte for byte.
+//! There is no `encoding_rs` support for EBCDIC: it implements the encodings
+//! the WHATWG spec lists, and none of them are EBCDIC. So the tables in
+//! `src/codepages.rs` are the whole implementation. The seven oldest are those
+//! of the Python codecs of the same name, which Docling's
+//! `EbcdicDocumentBackend` decodes with, so the two agree byte for byte. The
+//! others are IBM's own maps, as published with ICU.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::codepages;
+use crate::codepages::{self, CODE_PAGES};
 
 /// Code page used when a request leaves `encoding` empty.
 pub const DEFAULT_ENCODING: &str = "cp037";
 
 /// One supported code page: its canonical name and its 256-entry table.
 #[derive(Debug)]
-struct CodePage {
+pub(crate) struct CodePage {
     /// Canonical name, as echoed back in `LayoutInfo.encoding`.
-    name: &'static str,
+    pub(crate) name: &'static str,
     /// Byte-to-scalar table; `codepages::UNDEFINED` marks an unassigned byte.
-    table: &'static [u16; 256],
+    pub(crate) table: &'static [u16; 256],
 }
 
-/// Every code page this build can decode, in the order `GetServiceInfo`
-/// reports them.
-static CODE_PAGES: &[CodePage] = &[
-    CodePage {
-        name: "cp037",
-        table: &codepages::CP037,
-    },
-    CodePage {
-        name: "cp273",
-        table: &codepages::CP273,
-    },
-    CodePage {
-        name: "cp424",
-        table: &codepages::CP424,
-    },
-    CodePage {
-        name: "cp500",
-        table: &codepages::CP500,
-    },
-    CodePage {
-        name: "cp875",
-        table: &codepages::CP875,
-    },
-    CodePage {
-        name: "cp1026",
-        table: &codepages::CP1026,
-    },
-    CodePage {
-        name: "cp1140",
-        table: &codepages::CP1140,
-    },
+/// The IANA names that are not a number with a prefix, normalized. A number,
+/// with or without a prefix, needs no entry (see [`number`]).
+static ALIASES: &[(&str, u16)] = &[
+    ("ebcdiccpus", 37),
+    ("ebcdiccpca", 37),
+    ("ebcdiccpwt", 37),
+    ("ebcdiccpnl", 37),
+    ("ebcdiccpdk", 277),
+    ("ebcdiccpno", 277),
+    ("ebcdiccpfi", 278),
+    ("ebcdiccpse", 278),
+    ("ebcdiccpit", 280),
+    ("ebcdiccpes", 284),
+    ("ebcdiccpgb", 285),
+    ("ebcdiccpfr", 297),
+    ("ebcdiccphe", 424),
+    ("ebcdiccpbe", 500),
+    ("ebcdiccpch", 500),
+    ("ibmthai", 838),
+    ("csibmthai", 838),
+    ("ebcdiccproece", 870),
+    ("ebcdiccpyu", 870),
+    ("ebcdiccpis", 871),
+    ("ebcdicgreek", 875),
+    ("ebcdicuscanadaeuro", 1140),
+    ("ebcdicus37+euro", 1140),
+    ("ebcdicde273+euro", 1141),
+    ("ebcdicdk277+euro", 1142),
+    ("ebcdicno277+euro", 1142),
+    ("ebcdicfi278+euro", 1143),
+    ("ebcdicse278+euro", 1143),
+    ("ebcdicit280+euro", 1144),
+    ("ebcdices284+euro", 1145),
+    ("ebcdicgb285+euro", 1146),
+    ("ebcdicfr297+euro", 1147),
+    ("ebcdicinternational500+euro", 1148),
+    ("ebcdicis871+euro", 1149),
 ];
 
-/// Aliases accepted for a code page, beyond its canonical name.
-///
-/// The names people actually put in a config file: the IBM CCSID with and
-/// without a prefix, and the IANA `ebcdic-cp-*` spellings. Lookup normalizes
-/// away case, spaces, hyphens, and underscores first, so only genuinely
-/// different spellings need an entry.
-static ALIASES: &[(&str, &str)] = &[
-    ("037", "cp037"),
-    ("ibm037", "cp037"),
-    ("ibm-037", "cp037"),
-    ("ebcdiccpus", "cp037"),
-    ("ebcdiccpca", "cp037"),
-    ("ebcdiccpwt", "cp037"),
-    ("ebcdiccpnl", "cp037"),
-    ("csibm037", "cp037"),
-    ("273", "cp273"),
-    ("ibm273", "cp273"),
-    ("csibm273", "cp273"),
-    ("424", "cp424"),
-    ("ibm424", "cp424"),
-    ("ebcdiccphe", "cp424"),
-    ("csibm424", "cp424"),
-    ("500", "cp500"),
-    ("ibm500", "cp500"),
-    ("ebcdiccpbe", "cp500"),
-    ("ebcdiccpch", "cp500"),
-    ("csibm500", "cp500"),
-    ("875", "cp875"),
-    ("ibm875", "cp875"),
-    ("ebcdicgreek", "cp875"),
-    ("1026", "cp1026"),
-    ("ibm1026", "cp1026"),
-    ("csibm1026", "cp1026"),
-    ("1140", "cp1140"),
-    ("ibm1140", "cp1140"),
-    ("ebcdicuscanadaeuro", "cp1140"),
+/// EBCDIC code pages that this build does not carry. Most shift between one
+/// and two bytes for a character, which one table of 256 cannot express.
+static NOT_CARRIED: &[u16] = &[
+    290, 420, 423, 803, 880, 905, 924, 930, 933, 935, 937, 939, 1097, 1130, 1132, 1164, 1364, 1371,
+    1388, 1390, 1399, 5026, 5035,
 ];
 
 /// A resolved code page, ready to decode field bytes.
@@ -109,6 +85,11 @@ pub struct Codec {
 pub enum CodecError {
     /// The requested code page is not one this build carries.
     UnknownEncoding {
+        /// The name exactly as the caller spelled it.
+        requested: String,
+    },
+    /// An EBCDIC code page, but not one this build carries.
+    NotCarried {
         /// The name exactly as the caller spelled it.
         requested: String,
     },
@@ -129,6 +110,11 @@ impl std::fmt::Display for CodecError {
             Self::UnknownEncoding { requested } => write!(
                 f,
                 "unknown EBCDIC code page {requested:?}; this build carries {}",
+                supported_encodings().join(", ")
+            ),
+            Self::NotCarried { requested } => write!(
+                f,
+                "the EBCDIC code page {requested:?} is not in this build; it carries {}",
                 supported_encodings().join(", ")
             ),
             Self::UndefinedByte {
@@ -160,13 +146,27 @@ fn normalize(name: &str) -> String {
         .collect()
 }
 
+/// The number in a normalized name such as `cp037`, `ibm37`, `ccsid1141`,
+/// `csibm1141` or `37`. IANA writes `IBM01141`, so zeros in front do not count.
+fn number(name: &str) -> Option<u16> {
+    let digits = ["csibm", "ibm", "ccsid", "cp"]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name);
+    // `parse` alone would take a sign.
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 impl Codec {
     /// Resolve a code page by name. An empty name selects [`DEFAULT_ENCODING`].
     ///
     /// # Errors
     ///
-    /// [`CodecError::UnknownEncoding`] when the name matches no code page in
-    /// this build.
+    /// [`CodecError::NotCarried`] for an EBCDIC code page that is not in this
+    /// build, and [`CodecError::UnknownEncoding`] for any other name.
     pub fn resolve(name: &str) -> Result<Self, CodecError> {
         let wanted = if name.trim().is_empty() {
             DEFAULT_ENCODING
@@ -174,16 +174,25 @@ impl Codec {
             name.trim()
         };
         let key = normalize(wanted);
-        let canonical = ALIASES
+        let wanted_number = ALIASES
             .iter()
             .find(|(alias, _)| *alias == key)
-            .map_or(key.as_str(), |(_, canonical)| *canonical);
+            .map(|(_, number)| *number)
+            .or_else(|| number(&key));
+        let requested = wanted.to_string();
+        let Some(wanted_number) = wanted_number else {
+            return Err(CodecError::UnknownEncoding { requested });
+        };
         CODE_PAGES
             .iter()
-            .find(|page| page.name == canonical)
+            .find(|page| number(page.name) == Some(wanted_number))
             .map(|page| Self { page })
-            .ok_or_else(|| CodecError::UnknownEncoding {
-                requested: wanted.to_string(),
+            .ok_or_else(|| {
+                if NOT_CARRIED.contains(&wanted_number) {
+                    CodecError::NotCarried { requested }
+                } else {
+                    CodecError::UnknownEncoding { requested }
+                }
             })
     }
 
@@ -215,7 +224,7 @@ impl Codec {
                     index,
                 });
             }
-            // Every table entry is a BMP scalar taken from a Python codec, so
+            // Every table entry is a BMP scalar taken from a published map, so
             // it is never a surrogate and the conversion cannot fail.
             out.push(char::from_u32(u32::from(scalar)).unwrap_or(char::REPLACEMENT_CHARACTER));
         }
@@ -351,6 +360,117 @@ mod tests {
             );
         }
         assert_eq!(Codec::resolve("").unwrap().name(), "cp037");
+    }
+
+    /// The characters that every EBCDIC layout depends on.
+    #[test]
+    fn every_code_page_has_the_invariant_characters() {
+        let bytes: Vec<u8> = [
+            0x40..=0x40,
+            0xf0..=0xf9,
+            0xc1..=0xc9,
+            0xd1..=0xd9,
+            0xe2..=0xe9,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let expected = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let names = super::supported_encodings();
+        assert_eq!(names.len(), 37);
+        for name in names {
+            let codec = Codec::resolve(name).unwrap();
+            assert_eq!(codec.name(), name);
+            assert_eq!(codec.decode(&bytes).unwrap(), expected, "{name}");
+        }
+    }
+
+    /// One place on every page where a neighbour in the list says otherwise.
+    #[test]
+    fn every_added_code_page_is_the_one_it_is_called() {
+        for (name, byte, character) in [
+            ("cp277", 0x5b, "\u{c5}"),
+            ("cp278", 0x5b, "\u{c5}"),
+            ("cp278", 0x7b, "\u{c4}"),
+            ("cp280", 0x7b, "\u{a3}"),
+            ("cp284", 0x7b, "\u{d1}"),
+            ("cp285", 0x5b, "\u{a3}"),
+            ("cp297", 0x7b, "\u{a3}"),
+            ("cp297", 0xe0, "\u{e7}"),
+            ("cp838", 0x42, "\u{e01}"),
+            ("cp870", 0x9c, "\u{161}"),
+            ("cp871", 0x7c, "\u{d0}"),
+            ("cp1025", 0x77, "\u{430}"),
+            ("cp1047", 0xad, "["),
+            ("cp1047", 0xbd, "]"),
+            ("cp1112", 0x42, "\u{161}"),
+            ("cp1122", 0x8e, "\u{17e}"),
+            ("cp1123", 0x43, "\u{491}"),
+            ("cp1141", 0x9f, "\u{20ac}"),
+            ("cp1141", 0x4a, "\u{c4}"),
+            ("cp1142", 0x5a, "\u{20ac}"),
+            ("cp1143", 0x5a, "\u{20ac}"),
+            ("cp1144", 0x9f, "\u{20ac}"),
+            ("cp1145", 0x9f, "\u{20ac}"),
+            ("cp1146", 0x9f, "\u{20ac}"),
+            ("cp1147", 0x9f, "\u{20ac}"),
+            ("cp1148", 0x9f, "\u{20ac}"),
+            ("cp1149", 0x9f, "\u{20ac}"),
+            ("cp1153", 0x9f, "\u{20ac}"),
+            ("cp1154", 0xe1, "\u{20ac}"),
+            ("cp1155", 0x9f, "\u{20ac}"),
+            ("cp1156", 0x9f, "\u{20ac}"),
+            ("cp1157", 0x5a, "\u{20ac}"),
+            ("cp1158", 0xe1, "\u{20ac}"),
+            ("cp1160", 0xfe, "\u{20ac}"),
+        ] {
+            let codec = Codec::resolve(name).unwrap();
+            assert_eq!(
+                codec.decode(&[byte]).unwrap(),
+                character,
+                "{name} 0x{byte:02x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_is_found_however_it_is_written() {
+        for (spelling, name) in [
+            ("1141", "cp1141"),
+            ("IBM01141", "cp1141"),
+            ("csIBM01141", "cp1141"),
+            ("CCSID 1141", "cp1141"),
+            ("ebcdic-de-273+euro", "cp1141"),
+            ("cp37", "cp037"),
+            ("ibm-1047", "cp1047"),
+            ("ebcdic-cp-gb", "cp285"),
+            ("IBM-Thai", "cp838"),
+        ] {
+            assert_eq!(Codec::resolve(spelling).unwrap().name(), name, "{spelling}");
+        }
+        for name in [
+            "cp", "+37", "cp-1", "0", "cp1252", "99999999", "ibmcp037", "latin1",
+        ] {
+            assert!(
+                matches!(
+                    Codec::resolve(name),
+                    Err(CodecError::UnknownEncoding { requested }) if requested == name
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_double_byte_code_page_is_known_but_not_carried() {
+        for name in ["cp939", "IBM-930", "1399"] {
+            let error = Codec::resolve(name).unwrap_err();
+            assert!(
+                matches!(&error, CodecError::NotCarried { requested } if requested == name),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("cp1047"), "{error}");
+        }
     }
 
     #[test]
