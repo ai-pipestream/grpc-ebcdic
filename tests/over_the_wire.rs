@@ -37,11 +37,21 @@ async fn parse(
     encoding: &str,
     data: &[u8],
 ) -> Result<Vec<Event>, tonic::Status> {
+    parse_as(client, encoding, "01 R.\n05 TEXT PIC X(5).\n", data).await
+}
+
+/// Every event for the records of `copybook`.
+async fn parse_as(
+    client: &mut Client,
+    encoding: &str,
+    copybook: &str,
+    data: &[u8],
+) -> Result<Vec<Event>, tonic::Status> {
     let options = pb::ParseOptions {
         encoding: encoding.to_owned(),
         emit_document: true,
         layout_source: Some(pb::parse_options::LayoutSource::Copybook(
-            "01 R.\n05 TEXT PIC X(5).\n".to_owned(),
+            copybook.to_owned(),
         )),
         ..Default::default()
     };
@@ -145,4 +155,52 @@ async fn the_document_of_an_input_cut_short_says_so() {
             .expect("a Document");
         assert_eq!(!document.warnings.is_empty(), warned, "{size} bytes");
     }
+}
+
+/// A copybook whose amounts have the sign in front, in a character of its own.
+#[tokio::test]
+async fn a_separate_sign_is_read_and_a_wrong_one_names_the_field() {
+    let mut client = client().await;
+    let copybook = "01 R.\n05 ID PIC 9(2).\n\
+                    05 BALANCE PIC S9(3)V99 SIGN IS LEADING SEPARATE CHARACTER.\n";
+    // 07-12345 and 08+00050.
+    let mut data = vec![0xf0, 0xf7, 0x60, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5];
+    data.extend([0xf0, 0xf8, 0x4e, 0xf0, 0xf0, 0xf0, 0xf5, 0xf0]);
+    let events = parse_as(&mut client, "cp037", copybook, &data)
+        .await
+        .expect("parses");
+    let Event::LayoutInfo(layout) = &events[0] else {
+        panic!("the layout comes first: {:?}", events[0])
+    };
+    let field = &layout.records[0].fields[1];
+    assert_eq!(
+        (field.size, field.sign()),
+        (6, pb::SignPosition::LeadingSeparate)
+    );
+    let balances: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Record(row) => row.cells[1].value.clone(),
+            _ => None,
+        })
+        .map(|value| match value {
+            pb::cell::Value::Decimal(decimal) => (decimal.text, decimal.unscaled),
+            other => panic!("not a decimal: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        balances,
+        [
+            ("-123.45".to_string(), Some(-12_345)),
+            ("0.50".to_string(), Some(50))
+        ]
+    );
+
+    // A digit where the sign belongs.
+    data[2] = 0xf0;
+    let status = parse_as(&mut client, "cp037", copybook, &data)
+        .await
+        .expect_err("no sign");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert!(status.message().contains("BALANCE"), "{status:?}");
 }

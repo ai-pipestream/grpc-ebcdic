@@ -399,7 +399,7 @@ fn decode_field(
         FieldKind::Integer => number(decode_binary(bytes, true)?),
         FieldKind::UnsignedInteger => number(decode_binary(bytes, false)?),
         FieldKind::PackedDecimal => number(decode_packed(bytes)?),
-        FieldKind::ZonedDecimal => number(decode_zoned(bytes)?),
+        FieldKind::ZonedDecimal => number(decode_zoned(bytes, field.sign())?),
         FieldKind::Skip => Ok(FieldValue::Text(String::new())),
     }
 }

@@ -46,12 +46,34 @@ enum FieldType {
   FIELD_TYPE_PACKED_DECIMAL = 4;
 
   // Signed `USAGE DISPLAY` numeric: one digit in the low nibble of every
-  // byte, sign overpunched into the zone nibble of the last byte.
+  // byte, sign overpunched into the zone nibble of the last byte unless
+  // `sign` puts it somewhere else.
   FIELD_TYPE_ZONED_DECIMAL = 5;
 
   // Filler. The bytes are consumed to keep the record aligned and no cell is
   // emitted for them.
   FIELD_TYPE_SKIP = 6;
+}
+
+// Where a FIELD_TYPE_ZONED_DECIMAL field keeps its sign, the COBOL `SIGN`
+// clause. A sign on a field of any other type is INVALID_ARGUMENT.
+enum SignPosition {
+  // Not declared. Read as SIGN_POSITION_TRAILING_OVERPUNCH, COBOL's default.
+  SIGN_POSITION_UNSPECIFIED = 0;
+
+  // In the zone nibble of the last digit.
+  SIGN_POSITION_TRAILING_OVERPUNCH = 1;
+
+  // `SIGN LEADING`: in the zone nibble of the first digit.
+  SIGN_POSITION_LEADING_OVERPUNCH = 2;
+
+  // `SIGN LEADING SEPARATE`: a `+` or `-` of its own in front of the digits.
+  // The field is one byte wider than its digit count.
+  SIGN_POSITION_LEADING_SEPARATE = 3;
+
+  // `SIGN TRAILING SEPARATE`: a `+` or `-` of its own after the digits. The
+  // field is one byte wider than its digit count.
+  SIGN_POSITION_TRAILING_SEPARATE = 4;
 }
 
 // EbcdicField is a single fixed-width field of an EBCDIC record.
@@ -84,6 +106,9 @@ message EbcdicField {
   // declares a gap of unread bytes; a value behind it means the fields
   // overlap and the request is rejected with INVALID_ARGUMENT.
   optional uint32 offset = 6;
+
+  // Where a zoned decimal keeps its sign. A separate sign counts in `size`.
+  SignPosition sign = 7;
 }
 
 // EbcdicRecordLayout is the field layout of one record schema, i.e. a single
@@ -153,6 +178,9 @@ message ParseOptions {
     // Parsing rules as the JSON serialization of Docling's `EbcdicLayout`
     // pydantic model, exactly as `EbcdicBackendOptions.layout_file` would
     // hold it. Parsed in process; never a path on the server.
+    // A field may also have `offset`, `picture` and `sign`, the last as
+    // `trailing_overpunch`, `leading_overpunch`, `leading_separate` or
+    // `trailing_separate`.
     bytes layout_json = 3;
 
     // COBOL copybook source text, compiled in process into a single-schema
@@ -337,6 +365,9 @@ message FieldSchema {
   // Level-88 condition names declared under this field, in declaration order.
   // The closest thing a copybook has to an enumeration constraint.
   repeated ConditionName conditions = 11;
+
+  // Where the field keeps its sign, as the layout declared it.
+  SignPosition sign = 12;
 }
 
 // RecordSchema is one record layout as the server resolved it.

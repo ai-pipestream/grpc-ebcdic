@@ -107,6 +107,62 @@ impl FieldKind {
     }
 }
 
+/// Where a zoned decimal keeps its sign. The internal mirror of
+/// [`pb::SignPosition`]; a field that declares none has no `Sign`, and is read
+/// as [`Sign::TrailingOverpunch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sign {
+    /// In the zone nibble of the last digit, COBOL's default.
+    TrailingOverpunch,
+    /// In the zone nibble of the first digit.
+    LeadingOverpunch,
+    /// A `+` or `-` in front of the digits.
+    LeadingSeparate,
+    /// A `+` or `-` after the digits.
+    TrailingSeparate,
+}
+
+impl Sign {
+    /// The protobuf value this sign reports as.
+    #[must_use]
+    pub const fn to_proto(self) -> pb::SignPosition {
+        match self {
+            Self::TrailingOverpunch => pb::SignPosition::TrailingOverpunch,
+            Self::LeadingOverpunch => pb::SignPosition::LeadingOverpunch,
+            Self::LeadingSeparate => pb::SignPosition::LeadingSeparate,
+            Self::TrailingSeparate => pb::SignPosition::TrailingSeparate,
+        }
+    }
+
+    /// Resolve a protobuf sign position, `None` when none was declared.
+    ///
+    /// # Errors
+    ///
+    /// [`ParseError::Unsupported`] for a value this build does not know.
+    pub fn from_proto(value: i32) -> Result<Option<Self>, ParseError> {
+        match pb::SignPosition::try_from(value) {
+            Ok(pb::SignPosition::Unspecified) => Ok(None),
+            Ok(pb::SignPosition::TrailingOverpunch) => Ok(Some(Self::TrailingOverpunch)),
+            Ok(pb::SignPosition::LeadingOverpunch) => Ok(Some(Self::LeadingOverpunch)),
+            Ok(pb::SignPosition::LeadingSeparate) => Ok(Some(Self::LeadingSeparate)),
+            Ok(pb::SignPosition::TrailingSeparate) => Ok(Some(Self::TrailingSeparate)),
+            Err(_) => Err(ParseError::unsupported(format!(
+                "sign position {value} is not one this build decodes"
+            ))),
+        }
+    }
+
+    /// Bytes the sign takes beside the digits.
+    #[must_use]
+    pub const fn width(self) -> u32 {
+        match self {
+            Self::TrailingOverpunch | Self::LeadingOverpunch => 0,
+            Self::LeadingSeparate | Self::TrailingSeparate => 1,
+        }
+    }
+}
+
 /// One literal or one inclusive range of a level-88 `VALUE` clause.
 ///
 /// The bounds stay the copybook's own literals, quotes stripped and nothing
@@ -235,6 +291,8 @@ pub struct Field {
     pub kind: FieldKind,
     /// Implied decimal digits.
     pub scale: u32,
+    /// Where a zoned decimal keeps its sign, when the layout says.
+    pub sign: Option<Sign>,
     /// Original COBOL picture clause, for diagnostics.
     pub picture: String,
     /// What the source declaration said beyond the bytes.
@@ -242,6 +300,12 @@ pub struct Field {
 }
 
 impl Field {
+    /// Where a zoned decimal keeps its sign, COBOL's default unless declared.
+    #[must_use]
+    pub fn sign(&self) -> Sign {
+        self.sign.unwrap_or(Sign::TrailingOverpunch)
+    }
+
     /// The protobuf schema view of this field.
     #[must_use]
     pub fn to_schema(&self) -> pb::FieldSchema {
@@ -262,6 +326,9 @@ impl Field {
                 .iter()
                 .map(ConditionName::to_proto)
                 .collect(),
+            sign: self
+                .sign
+                .map_or(pb::SignPosition::Unspecified, Sign::to_proto) as i32,
         }
     }
 }
@@ -377,6 +444,8 @@ pub(crate) struct RawField {
     pub(crate) kind: FieldKind,
     /// Declared scale.
     pub(crate) scale: u32,
+    /// Declared sign position.
+    pub(crate) sign: Option<Sign>,
     /// Picture clause, when the source carried one.
     pub(crate) picture: String,
     /// Explicit offset, when the source carried one.
@@ -456,11 +525,14 @@ fn from_proto(layout: &pb::EbcdicLayout) -> Result<RawLayout, ParseError> {
     fn field(field: &pb::EbcdicField) -> Result<RawField, ParseError> {
         let kind = FieldKind::from_proto(field.r#type)
             .map_err(|err| ParseError::unsupported(format!("field {:?}: {err}", field.name)))?;
+        let sign = Sign::from_proto(field.sign)
+            .map_err(|err| ParseError::unsupported(format!("field {:?}: {err}", field.name)))?;
         Ok(RawField {
             name: field.name.clone(),
             size: field.size,
             kind,
             scale: field.scale,
+            sign,
             picture: field.picture.clone(),
             offset: field.offset,
             // A protobuf layout is a flat field list: no levels, no groups, no
@@ -540,6 +612,10 @@ struct JsonField {
     /// Implied decimal digits.
     #[serde(default)]
     scale: u32,
+    /// Sign position. Not part of Docling's model, whose zoned fields all have
+    /// the trailing overpunch.
+    #[serde(default)]
+    sign: Option<Sign>,
     /// Byte offset. Not part of Docling's model; accepted as the same optional
     /// cross-check the protobuf form offers.
     #[serde(default)]
@@ -557,6 +633,7 @@ impl From<JsonField> for RawField {
             size: field.size,
             kind: field.r#type.into(),
             scale: field.scale,
+            sign: field.sign,
             picture: field.picture.unwrap_or_default(),
             offset: field.offset,
             // Same flat shape as the protobuf form.
@@ -630,13 +707,37 @@ fn from_json(bytes: &[u8]) -> Result<RawLayout, ParseError> {
 fn check_width(field: &RawField, context: &str) -> Result<(), ParseError> {
     let limit = match field.kind {
         FieldKind::PackedDecimal => MAX_PACKED_BYTES,
-        FieldKind::ZonedDecimal => MAX_ZONED_BYTES,
+        FieldKind::ZonedDecimal => MAX_ZONED_BYTES + sign_width(field),
         FieldKind::Integer | FieldKind::UnsignedInteger => MAX_BINARY_BYTES,
         FieldKind::Text | FieldKind::Skip => MAX_RECORD_BYTES,
     };
     if field.size > limit {
         return Err(ParseError::unsupported(format!(
             "{context} field {:?} is {} bytes; this build decodes at most {limit}",
+            field.name, field.size
+        )));
+    }
+    Ok(())
+}
+
+/// Bytes of a field that hold its sign and no digit.
+fn sign_width(field: &RawField) -> u32 {
+    field.sign.map_or(0, Sign::width)
+}
+
+/// Check that a declared sign is on a field that has one, with room for a digit
+/// beside it.
+fn check_sign(field: &RawField, context: &str) -> Result<(), ParseError> {
+    if field.sign.is_some() && field.kind != FieldKind::ZonedDecimal {
+        return Err(ParseError::invalid(format!(
+            "{context} field {:?} declares a sign position but is not a zoned decimal, the only \
+             type whose sign can be somewhere else",
+            field.name
+        )));
+    }
+    if field.size <= sign_width(field) {
+        return Err(ParseError::invalid(format!(
+            "{context} field {:?} is {} byte wide, which leaves no digit beside its separate sign",
             field.name, field.size
         )));
     }
@@ -651,8 +752,8 @@ const MAX_BINARY_DIGITS: u32 = 39;
 /// The scale is how many zeros a rendered value may be padded with, so an
 /// unchecked one lets a one-byte field allocate gigabytes per cell. No field
 /// can carry more fractional digits than it has digits at all: a packed field
-/// holds two per byte less the sign nibble, a zoned field one per byte, and a
-/// binary field at most [`MAX_BINARY_DIGITS`].
+/// holds two per byte less the sign nibble, a zoned field one per byte that is
+/// not a separate sign, and a binary field at most [`MAX_BINARY_DIGITS`].
 fn check_scale(field: &RawField, context: &str) -> Result<(), ParseError> {
     // A filler keeps its picture's scale but is never rendered, so the scale
     // allocates nothing; `05 FILLER PIC S9(3)V99 COMP-3` is ordinary.
@@ -667,7 +768,7 @@ fn check_scale(field: &RawField, context: &str) -> Result<(), ParseError> {
     }
     let digits = match field.kind {
         FieldKind::PackedDecimal => field.size.saturating_mul(2).saturating_sub(1),
-        FieldKind::ZonedDecimal => field.size,
+        FieldKind::ZonedDecimal => field.size - sign_width(field),
         _ => MAX_BINARY_DIGITS,
     };
     if field.scale > digits {
@@ -693,6 +794,7 @@ fn prefix_field(raw: RawField, role: &str) -> Result<Field, ParseError> {
         )));
     }
     check_width(&raw, role)?;
+    check_sign(&raw, role)?;
     check_scale(&raw, role)?;
     let name = if raw.name.is_empty() {
         role.to_string()
@@ -704,6 +806,7 @@ fn prefix_field(raw: RawField, role: &str) -> Result<Field, ParseError> {
         size: raw.size,
         kind: raw.kind,
         scale: raw.scale,
+        sign: raw.sign,
         picture: raw.picture,
         declaration: Declaration {
             path: name.clone(),
@@ -814,6 +917,7 @@ fn validate(raw: RawLayout, source: pb::LayoutSource) -> Result<Layout, ParseErr
                 )));
             }
             check_width(&raw_field, &format!("record {name:?}"))?;
+            check_sign(&raw_field, &format!("record {name:?}"))?;
             let offset = match raw_field.offset {
                 None => cursor,
                 Some(declared) if declared >= cursor => declared,
@@ -860,6 +964,7 @@ fn validate(raw: RawLayout, source: pb::LayoutSource) -> Result<Layout, ParseErr
                 size: raw_field.size,
                 kind: raw_field.kind,
                 scale: raw_field.scale,
+                sign: raw_field.sign,
                 picture: raw_field.picture,
                 declaration,
             });
@@ -888,357 +993,4 @@ fn validate(raw: RawLayout, source: pb::LayoutSource) -> Result<Layout, ParseErr
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{FieldKind, resolve};
-    use crate::error::ParseError;
-    use crate::proto::v1 as pb;
-
-    /// A three-field layout: text, packed, filler.
-    fn sample_layout() -> pb::EbcdicLayout {
-        pb::EbcdicLayout {
-            records: vec![pb::EbcdicRecordLayout {
-                name: "CUSTOMER".into(),
-                selector: None,
-                fields: vec![
-                    pb::EbcdicField {
-                        name: "NAME".into(),
-                        size: 8,
-                        r#type: pb::FieldType::String as i32,
-                        ..Default::default()
-                    },
-                    pb::EbcdicField {
-                        name: "BALANCE".into(),
-                        size: 5,
-                        r#type: pb::FieldType::PackedDecimal as i32,
-                        scale: 2,
-                        ..Default::default()
-                    },
-                    pb::EbcdicField {
-                        name: String::new(),
-                        size: 3,
-                        r#type: pb::FieldType::Skip as i32,
-                        ..Default::default()
-                    },
-                ],
-            }],
-            ..Default::default()
-        }
-    }
-
-    /// Wrap a layout in the options message.
-    fn options(layout: pb::EbcdicLayout) -> pb::ParseOptions {
-        pb::ParseOptions {
-            layout_source: Some(pb::parse_options::LayoutSource::Layout(layout)),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn offsets_are_the_running_sum_of_the_sizes() {
-        let layout = resolve(&options(sample_layout())).expect("valid layout");
-        let record = &layout.records[0];
-        assert_eq!(record.size, 16);
-        assert_eq!(
-            record
-                .fields
-                .iter()
-                .map(|f| (f.offset, f.size))
-                .collect::<Vec<_>>(),
-            vec![(0, 8), (8, 5), (13, 3)]
-        );
-        assert_eq!(record.fields[2].kind, FieldKind::Skip);
-    }
-
-    #[test]
-    fn a_flat_layout_form_still_gives_every_field_a_path() {
-        // The protobuf and JSON forms have no groups and no levels, so a
-        // consumer of the schema reads `path` unconditionally and gets the
-        // field name when that is all there is.
-        let layout = resolve(&options(sample_layout())).expect("valid layout");
-        let record = &layout.records[0];
-        assert_eq!(
-            record
-                .fields
-                .iter()
-                .map(|f| f.declaration.path.as_str())
-                .collect::<Vec<_>>(),
-            vec!["NAME", "BALANCE", ""]
-        );
-        assert!(
-            record.fields.iter().all(|f| f.declaration.level.is_none()
-                && f.declaration.occurs_index.is_none()
-                && f.declaration.conditions.is_empty()),
-            "a flat form declares no hierarchy and must not invent one"
-        );
-    }
-
-    #[test]
-    fn a_missing_layout_is_invalid_argument_and_says_why() {
-        let err = resolve(&pb::ParseOptions::default()).unwrap_err();
-        let ParseError::Invalid(message) = &err else {
-            panic!("got {err:?}")
-        };
-        assert!(message.contains("copybook"), "{message}");
-        assert!(message.contains("layout_json"), "{message}");
-    }
-
-    #[test]
-    fn an_explicit_offset_may_leave_a_gap_but_never_overlap() {
-        let mut layout = sample_layout();
-        layout.records[0].fields[1].offset = Some(10);
-        let resolved = resolve(&options(layout.clone())).expect("a gap is a legal skip");
-        assert_eq!(resolved.records[0].fields[1].offset, 10);
-        assert_eq!(resolved.records[0].size, 18);
-
-        layout.records[0].fields[1].offset = Some(4);
-        let err = resolve(&options(layout)).unwrap_err();
-        let ParseError::Invalid(message) = &err else {
-            panic!("got {err:?}")
-        };
-        assert!(message.contains("overlap"), "{message}");
-    }
-
-    #[test]
-    fn several_schemas_need_a_record_type_field_and_unique_selectors() {
-        let mut layout = sample_layout();
-        let mut second = layout.records[0].clone();
-        second.name = "ORDER".into();
-        layout.records.push(second);
-
-        let err = resolve(&options(layout.clone())).unwrap_err();
-        assert!(
-            matches!(&err, ParseError::Invalid(m) if m.contains("record_type_field")),
-            "got {err:?}"
-        );
-
-        layout.record_type_field = Some(pb::EbcdicField {
-            name: "RECTYPE".into(),
-            size: 1,
-            r#type: pb::FieldType::String as i32,
-            ..Default::default()
-        });
-        let err = resolve(&options(layout.clone())).unwrap_err();
-        assert!(
-            matches!(&err, ParseError::Invalid(m) if m.contains("selector")),
-            "got {err:?}"
-        );
-
-        layout.records[0].selector = Some("C".into());
-        layout.records[1].selector = Some("C".into());
-        let err = resolve(&options(layout.clone())).unwrap_err();
-        assert!(
-            matches!(&err, ParseError::Invalid(m) if m.contains("matches two schemas")),
-            "got {err:?}"
-        );
-
-        layout.records[1].selector = Some("O".into());
-        let resolved = resolve(&options(layout)).expect("distinct selectors resolve");
-        assert_eq!(resolved.prefix_size, 1);
-        assert_eq!(
-            resolved.select(Some("O")).map(|r| r.name.as_str()),
-            Some("ORDER")
-        );
-        assert!(resolved.select(Some("Z")).is_none());
-    }
-
-    #[test]
-    fn duplicate_field_names_are_rejected_but_fillers_may_repeat() {
-        let mut layout = sample_layout();
-        layout.records[0].fields[1].name = "NAME".into();
-        let err = resolve(&options(layout)).unwrap_err();
-        assert!(
-            matches!(&err, ParseError::Invalid(m) if m.contains("two fields named")),
-            "got {err:?}"
-        );
-
-        let mut layout = sample_layout();
-        let filler = layout.records[0].fields[2].clone();
-        layout.records[0].fields.push(filler);
-        resolve(&options(layout)).expect("two anonymous fillers are fine");
-    }
-
-    #[test]
-    fn an_unknown_field_type_is_unimplemented_not_text() {
-        // A newer client's type, such as a float or native binary, must not
-        // be decoded as character data.
-        let mut layout = sample_layout();
-        layout.records[0].fields[1].r#type = 99;
-        let err = resolve(&options(layout)).unwrap_err();
-        assert!(
-            matches!(&err, ParseError::Unsupported(m) if m.contains("99") && m.contains("BALANCE")),
-            "got {err:?}"
-        );
-
-        // The prefix fields go through the same path.
-        let mut layout = sample_layout();
-        layout.record_type_field = Some(pb::EbcdicField {
-            name: "KIND".into(),
-            size: 1,
-            r#type: 42,
-            ..Default::default()
-        });
-        let err = resolve(&options(layout)).unwrap_err();
-        assert!(matches!(err, ParseError::Unsupported(_)), "got {err:?}");
-    }
-
-    #[test]
-    fn a_filler_with_an_implied_decimal_still_resolves() {
-        // FILLER keeps its picture's scale but is skipped, never rendered.
-        let copybook = "       01 REC.\n\
-                        \x20          05 A PIC X.\n\
-                        \x20          05 FILLER PIC S9(3)V99 COMP-3.\n";
-        resolve(&pb::ParseOptions {
-            layout_source: Some(pb::parse_options::LayoutSource::Copybook(copybook.into())),
-            ..Default::default()
-        })
-        .expect("a scaled filler is an ordinary copybook");
-    }
-
-    #[test]
-    fn a_scale_past_the_digits_a_field_holds_is_invalid_argument() {
-        // Each rendered cell is padded to `scale` digits, so an unbounded
-        // scale is an allocation per cell of whatever the caller asked for.
-        for (kind, size, most) in [
-            (pb::FieldType::PackedDecimal, 5, 9),
-            (pb::FieldType::ZonedDecimal, 5, 5),
-            (pb::FieldType::Integer, 4, 39),
-        ] {
-            let mut layout = sample_layout();
-            layout.records[0].fields[1].r#type = kind as i32;
-            layout.records[0].fields[1].size = size;
-            layout.records[0].fields[1].scale = most;
-            resolve(&options(layout.clone())).expect("a scale the field can hold");
-            layout.records[0].fields[1].scale = most + 1;
-            let err = resolve(&options(layout)).unwrap_err();
-            assert!(
-                matches!(&err, ParseError::Invalid(m) if m.contains("BALANCE")),
-                "{kind:?}: got {err:?}"
-            );
-        }
-
-        // The JSON form, and the prefix fields, are held to the same bound.
-        let json = br#"{"records":[{"fields":[
-            {"name":"N","size":1,"type":"packed_decimal","scale":4000000000}]}]}"#;
-        let err = resolve(&pb::ParseOptions {
-            layout_source: Some(pb::parse_options::LayoutSource::LayoutJson(json.to_vec())),
-            ..Default::default()
-        })
-        .unwrap_err();
-        assert!(matches!(err, ParseError::Invalid(_)), "got {err:?}");
-        let mut layout = sample_layout();
-        layout.record_type_field = Some(pb::EbcdicField {
-            name: "KIND".into(),
-            size: 1,
-            r#type: pb::FieldType::PackedDecimal as i32,
-            scale: 200_000_000,
-            ..Default::default()
-        });
-        layout.records[0].selector = Some("1".into());
-        let err = resolve(&options(layout)).unwrap_err();
-        assert!(matches!(err, ParseError::Invalid(_)), "got {err:?}");
-    }
-
-    #[test]
-    fn a_layout_with_too_many_fields_is_unimplemented() {
-        let mut layout = sample_layout();
-        layout.records[0].fields = (0..=super::MAX_LAYOUT_FIELDS)
-            .map(|index| pb::EbcdicField {
-                name: format!("F{index}"),
-                size: 1,
-                ..Default::default()
-            })
-            .collect();
-        let err = resolve(&options(layout)).unwrap_err();
-        assert!(
-            matches!(&err, ParseError::Unsupported(m) if m.contains("fields")),
-            "got {err:?}"
-        );
-    }
-
-    #[test]
-    fn a_field_wider_than_its_decoder_is_unimplemented() {
-        let mut layout = sample_layout();
-        layout.records[0].fields[1].size = 64;
-        let err = resolve(&options(layout)).unwrap_err();
-        assert!(matches!(err, ParseError::Unsupported(_)), "got {err:?}");
-    }
-
-    #[test]
-    fn the_docling_json_shape_loads_and_matches_the_protobuf_one() {
-        let json = br#"{
-            "records": [{
-                "name": "CUSTOMER",
-                "fields": [
-                    {"name": "NAME", "size": 8, "type": "string"},
-                    {"name": "BALANCE", "size": 5, "type": "packed_decimal", "scale": 2},
-                    {"name": "", "size": 3, "type": "skip"}
-                ]
-            }]
-        }"#;
-        let from_json = resolve(&pb::ParseOptions {
-            layout_source: Some(pb::parse_options::LayoutSource::LayoutJson(json.to_vec())),
-            ..Default::default()
-        })
-        .expect("Docling JSON loads");
-        let from_proto = resolve(&options(sample_layout())).unwrap();
-        assert_eq!(from_json.records, from_proto.records);
-        assert_eq!(from_json.source, pb::LayoutSource::Json);
-        assert_eq!(from_proto.source, pb::LayoutSource::Proto);
-    }
-
-    #[test]
-    fn a_json_field_without_a_type_defaults_to_character_data() {
-        let json = br#"{"records": [{"fields": [{"name": "F", "size": 4}]}]}"#;
-        let layout = resolve(&pb::ParseOptions {
-            layout_source: Some(pb::parse_options::LayoutSource::LayoutJson(json.to_vec())),
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(layout.records[0].name, "record");
-        assert_eq!(layout.records[0].fields[0].kind, FieldKind::Text);
-    }
-
-    #[test]
-    fn a_misspelled_json_key_is_invalid_argument_and_is_named() {
-        // Each of these used to load: the key was ignored and its default
-        // applied, so `scael` meant scale 0 and `typ` meant character data.
-        for (json, key) in [
-            (
-                &br#"{"records": [{"fields": [{"name": "F", "size": 5, "type": "packed_decimal", "scael": 2}]}]}"#[..],
-                "scael",
-            ),
-            (
-                br#"{"records": [{"fields": [{"name": "F", "size": 5, "typ": "packed_decimal"}]}]}"#,
-                "typ",
-            ),
-            (
-                br#"{"records": [{"fields": [{"name": "F", "size": 4}], "selectr": "C"}]}"#,
-                "selectr",
-            ),
-            (
-                br#"{"records": [{"fields": [{"name": "F", "size": 4}]}], "header_sise": 80}"#,
-                "header_sise",
-            ),
-        ] {
-            let err = resolve(&pb::ParseOptions {
-                layout_source: Some(pb::parse_options::LayoutSource::LayoutJson(json.to_vec())),
-                ..Default::default()
-            })
-            .unwrap_err();
-            assert!(
-                matches!(&err, ParseError::Invalid(m) if m.contains(key)),
-                "the unknown key {key:?} should be named, got {err:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn malformed_json_is_invalid_argument_not_a_panic() {
-        let err = resolve(&pb::ParseOptions {
-            layout_source: Some(pb::parse_options::LayoutSource::LayoutJson(b"{".to_vec())),
-            ..Default::default()
-        })
-        .unwrap_err();
-        assert!(matches!(err, ParseError::Invalid(_)), "got {err:?}");
-    }
-}
+mod tests;
