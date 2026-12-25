@@ -55,6 +55,15 @@ async fn parse_as(
         )),
         ..Default::default()
     };
+    parse_with(client, options, data).await
+}
+
+/// Every event for these options.
+async fn parse_with(
+    client: &mut Client,
+    options: pb::ParseOptions,
+    data: &[u8],
+) -> Result<Vec<Event>, tonic::Status> {
     let frames = [Frame::Options(options), Frame::Chunk(data.to_vec())]
         .map(|frame| pb::ParseEbcdicRequest { frame: Some(frame) });
     let mut stream = client
@@ -203,4 +212,47 @@ async fn a_separate_sign_is_read_and_a_wrong_one_names_the_field() {
         .expect_err("no sign");
     assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
     assert!(status.message().contains("BALANCE"), "{status:?}");
+}
+
+/// A file with RECFM=VB as a transfer leaves it, read with a copybook.
+#[tokio::test]
+async fn a_blocked_file_with_its_descriptor_words_is_read_with_a_copybook() {
+    let mut client = client().await;
+    let options = pb::ParseOptions {
+        emit_document: true,
+        layout_source: Some(pb::parse_options::LayoutSource::Copybook(
+            "01 R.\n05 TEXT PIC X(2).\n".to_owned(),
+        )),
+        record_framing: pb::RecordFraming::BdwRdw as i32,
+        ..Default::default()
+    };
+    // A block of two records, and one of a single, longer record.
+    let mut data = vec![0, 16, 0, 0];
+    data.extend([0, 6, 0, 0, 0xc1, 0xc1, 0, 6, 0, 0, 0xc2, 0xc2]);
+    data.extend([0, 11, 0, 0, 0, 7, 0, 0, 0xc3, 0xc3, 0xc4]);
+    let events = parse_with(&mut client, options.clone(), &data)
+        .await
+        .expect("parses");
+    assert_eq!(texts(&events), ["AA", "BB", "CC"]);
+    assert!(
+        matches!(&events[0], Event::LayoutInfo(layout)
+            if layout.record_framing() == pb::RecordFraming::BdwRdw && layout.prefix_size == 4),
+        "{:?}",
+        events[0]
+    );
+    assert!(
+        matches!(events.last(), Some(Event::Status(status))
+            if status.bytes_consumed == 27 && status.undecoded_bytes == 1
+                && status.warnings.is_empty()),
+        "{:?}",
+        events.last()
+    );
+
+    // The first segment of a spanned record.
+    data[6] = 1;
+    let status = parse_with(&mut client, options, &data)
+        .await
+        .expect_err("a spanned record");
+    assert_eq!(status.code(), Code::Unimplemented, "{status:?}");
+    assert!(status.message().contains("spanned"), "{status:?}");
 }

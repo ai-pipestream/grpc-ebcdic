@@ -224,6 +224,36 @@ message ParseOptions {
   // trailer. The `record` events are unaffected either way: they remain the
   // complete, lossless result.
   bool emit_document = 9;
+
+  // The descriptor words the transfer left in front of the records. Applies
+  // to every layout form, a copybook too.
+  RecordFraming record_framing = 10;
+}
+
+// RecordFraming says which descriptor words stand in front of the records: how
+// a file with RECFM=V or RECFM=VB arrives when the transfer keeps them.
+//
+// A record's descriptor word gives its length, so a layout for such a file has
+// no `record_length_field`; one that does is INVALID_ARGUMENT. A
+// `record_type_field` is read right after the word. The words count in
+// `LayoutInfo.prefix_size`, `RecordRow.byte_offset` and
+// `RecordRow.byte_length`, and are not part of any schema.
+enum RecordFraming {
+  // None. A record has its schema's size, or the length its
+  // `record_length_field` gives.
+  RECORD_FRAMING_UNSPECIFIED = 0;
+
+  // A four-byte record descriptor word (RDW) in front of every record: a
+  // two-byte big-endian length that includes the word, then two zero bytes. A
+  // segment of a spanned record, which has a code there, is UNIMPLEMENTED.
+  RECORD_FRAMING_RDW = 1;
+
+  // Records with an RDW, in blocks that each have a four-byte block descriptor
+  // word (BDW) in front: a two-byte big-endian length that includes the word
+  // and two zero bytes, or, with the first bit set, a 31-bit length. A block's
+  // records must fill it, up to zeros at its end. The BDW and those zeros are
+  // in no record's extent, only in `ParseStatus.bytes_consumed`.
+  RECORD_FRAMING_BDW_RDW = 2;
 }
 
 // Decimal is an exact base-10 number: `unscaled * 10^-scale`.
@@ -413,12 +443,16 @@ message LayoutInfo {
   // Bytes held back and skipped at the end of the input.
   uint32 footer_size = 5;
 
-  // Length of the prefix read ahead of every record, zero when the layout
-  // declares neither a length nor a type field.
+  // Length of the prefix read ahead of every record, a record descriptor word
+  // included. Zero when there is no such word and the layout declares neither
+  // a length nor a type field.
   uint32 prefix_size = 6;
 
   // Where the layout came from, so a caller can see how a copybook compiled.
   LayoutSource source = 7;
+
+  // The descriptor words the walk expects, as the request set them.
+  RecordFraming record_framing = 8;
 }
 
 // LayoutSource records which of the three layout forms a request used.

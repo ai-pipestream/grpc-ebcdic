@@ -18,7 +18,7 @@ integers, and no value crosses the wire as a float or a JSON blob.
 
 ```bash
 cargo build --release          # protoc is the only non-Rust build dependency
-cargo test                     # 116 tests, no network, no fixture files
+cargo test                     # No network, no fixture files
 cargo clippy --all-targets     # pedantic, clean
 buf lint                       # STANDARD + COMMENTS, no comment ignores
 ./target/release/grpc-ebcdic   # listens on 0.0.0.0:50063
@@ -399,6 +399,20 @@ total record length, prefix included; set it for variable-length records. The
 declared length may exceed the schema's extent (the surplus is inter-record
 slack and is skipped), while a length shorter than the schema is refused.
 
+A file with RECFM=V or RECFM=VB can arrive with its descriptor words. Set
+`ParseOptions.record_framing`, with any layout form, a copybook too:
+
+- `RECORD_FRAMING_RDW`: a four-byte record descriptor word in front of every
+  record.
+- `RECORD_FRAMING_BDW_RDW`: the same, and a four-byte block descriptor word in
+  front of every block, in the usual or the large-block form.
+
+The record's word gives its length, so such a layout has no
+`record_length_field`; a `record_type_field` is read right after the word. A
+word that is not one, a record that passes the end of its block, or anything
+but zeros after a block's last record is `INVALID_ARGUMENT` with the byte it
+was found at. Spanned records (RECFM=VS and VBS) are `UNIMPLEMENTED`.
+
 `header_size` and `footer_size` bytes are skipped at the boundaries. The footer
 is held back incrementally (any byte more than `footer_size` from the
 high-water mark is definitely data), so a layout with a footer still streams
@@ -487,7 +501,7 @@ grpc-ebcdic metrics: parses{started=12,completed=11,failed=1,rejected=0} records
 cargo test
 ```
 
-116 tests, none of which touch the network beyond localhost or the disk at all.
+None of the tests touches the network beyond localhost or the disk at all.
 There are no fixture files: every record is assembled in the test from a
 copybook written as a string literal plus an EBCDIC encoder that writes zoned,
 packed, and binary fields from the COBOL definitions. A round trip is therefore
