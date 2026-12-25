@@ -66,11 +66,16 @@ static ALIASES: &[(&str, u16)] = &[
     ("ebcdicis871+euro", 1149),
 ];
 
-/// EBCDIC code pages that this build does not carry. Most shift between one
-/// and two bytes for a character, which one table of 256 cannot express.
+/// EBCDIC code pages that this build does not carry: every other page whose
+/// table in ICU, in glibc or in Java has the blank at 0x40 and the digit 1 at
+/// 0xF1. Many shift between one and two bytes for a character, which one table
+/// of 256 cannot express.
 static NOT_CARRIED: &[u16] = &[
-    290, 420, 423, 803, 880, 905, 924, 930, 933, 935, 937, 939, 1097, 1130, 1132, 1164, 1364, 1371,
-    1388, 1390, 1399, 5026, 5035,
+    38, 256, 274, 275, 281, 282, 286, 290, 293, 420, 423, 425, 803, 833, 836, 880, 905, 918, 924,
+    930, 931, 933, 935, 937, 939, 1027, 1070, 1079, 1081, 1084, 1097, 1130, 1132, 1137, 1159, 1164,
+    1165, 1166, 1364, 1371, 1377, 1388, 1390, 1399, 4517, 4899, 4971, 5026, 5035, 5123, 5233, 5473,
+    5486, 5495, 8482, 8612, 9030, 9067, 9580, 12712, 13121, 13124, 13218, 13676, 16804, 28709,
+    33058,
 ];
 
 /// A resolved code page, ready to decode field bytes.
@@ -181,7 +186,12 @@ impl Codec {
             .or_else(|| number(&key));
         let requested = wanted.to_string();
         let Some(wanted_number) = wanted_number else {
-            return Err(CodecError::UnknownEncoding { requested });
+            // Such as `EBCDIC-AT-DE-A`: the name itself says what it is.
+            return Err(if key.contains("ebcdic") {
+                CodecError::NotCarried { requested }
+            } else {
+                CodecError::UnknownEncoding { requested }
+            });
         };
         CODE_PAGES
             .iter()
@@ -450,6 +460,8 @@ mod tests {
         }
         for name in [
             "cp", "+37", "cp-1", "0", "cp1252", "99999999", "ibmcp037", "latin1",
+            // Lao and Thai pages that extend ASCII.
+            "cp1133", "cp1161",
         ] {
             assert!(
                 matches!(
@@ -462,8 +474,17 @@ mod tests {
     }
 
     #[test]
-    fn a_double_byte_code_page_is_known_but_not_carried() {
-        for name in ["cp939", "IBM-930", "1399"] {
+    fn an_ebcdic_code_page_that_is_not_carried_is_told_from_no_code_page() {
+        for name in [
+            "cp939",
+            "IBM-930",
+            "1399",
+            "cp274",
+            "cp1137",
+            "IBM038",
+            "csEBCDICATDEA",
+            "EBCDIC-BE",
+        ] {
             let error = Codec::resolve(name).unwrap_err();
             assert!(
                 matches!(&error, CodecError::NotCarried { requested } if requested == name),

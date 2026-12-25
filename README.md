@@ -429,8 +429,9 @@ rather than buffering the file.
 
 Names resolve through the usual aliases (`IBM-037`, `037`, `IBM01141`,
 `ebcdic-cp-us`, and friends). A name that is no EBCDIC code page is
-`INVALID_ARGUMENT` and lists what is available. A page that this build does not
-carry, such as the double-byte `cp939`, is `UNIMPLEMENTED`.
+`INVALID_ARGUMENT` and lists what is available. An EBCDIC page that this build
+does not carry is `UNIMPLEMENTED`: the ones that ICU, glibc or Java know, such as
+the double-byte `cp939`, and any other name with `ebcdic` in it.
 
 The tables in `src/codepages.rs` are generated. `cp037`, `cp273`, `cp424`,
 `cp500`, `cp875`, `cp1026` and `cp1140` come from the Python codecs of the same

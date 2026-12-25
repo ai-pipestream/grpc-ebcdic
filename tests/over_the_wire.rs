@@ -96,6 +96,8 @@ async fn a_code_page_that_is_not_there_is_refused_by_name() {
     let mut client = client().await;
     for (encoding, code) in [
         ("cp939", Code::Unimplemented),
+        ("cp274", Code::Unimplemented),
+        ("cp1133", Code::InvalidArgument),
         ("utf-8", Code::InvalidArgument),
     ] {
         let status = parse(&mut client, encoding, &[0xc1; 5])
