@@ -46,6 +46,7 @@ pub mod document_fold;
 pub mod error;
 pub mod layout;
 pub mod metrics;
+pub mod metrics_http;
 pub mod proto;
 pub mod server;
 pub mod service;

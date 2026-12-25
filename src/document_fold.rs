@@ -285,35 +285,6 @@ impl DocumentFold {
         }
     }
 
-    /// Warnings for every schema whose rows did not all fit.
-    ///
-    /// Call before [`take`](Self::take) and merge the result into the trailer:
-    /// a cap that shortens a table without saying so is the silent-truncation
-    /// failure this whole channel exists to avoid.
-    #[must_use]
-    pub fn truncation_warnings(&self) -> Vec<pb::ParseWarning> {
-        self.tables
-            .iter()
-            .filter(|state| state.dropped > 0)
-            .map(|state| pb::ParseWarning {
-                code: pb::WarningCode::DocumentRowsTruncated as i32,
-                message: format!(
-                    "record schema {:?} produced {} rows past the Document fold cap ({} rows \
-                     per schema, about {} bytes per Document); its table holds the first {} and \
-                     {} were dropped. Every row was sent as a `record` event, so re-run with a \
-                     smaller max_records for a whole Document.",
-                    state.name,
-                    state.dropped,
-                    self.row_cap,
-                    self.byte_cap,
-                    state.rows,
-                    state.dropped
-                ),
-                byte_offset: state.first_dropped_offset,
-            })
-            .collect()
-    }
-
     /// Finish the fold and hand back the Document.
     ///
     /// This is where the document is written: the description, then the
