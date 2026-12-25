@@ -42,7 +42,7 @@
 use crate::error::ParseError;
 use crate::layout::{
     ConditionName, ConditionValue, Declaration, FieldKind, GroupCondition, MAX_LAYOUT_FIELDS,
-    MAX_RECORD_BYTES, RawField, RawLayout, RawRecord,
+    MAX_RECORD_BYTES, RawField, RawLayout, RawRecord, Sign,
 };
 
 /// Largest `OCCURS` count the compiler will expand.
@@ -273,6 +273,8 @@ struct Item {
     /// Usage the item itself declares, absent when it names none and so
     /// takes its group's, or `DISPLAY` when no group above it names one.
     usage: Option<Usage>,
+    /// `SIGN` clause, absent when the item takes its group's or the default.
+    sign: Option<Sign>,
     /// `OCCURS` count, absent when the item is not a table.
     occurs: Option<u32>,
     /// Level-88 condition names declared under this item, in source order.
@@ -338,10 +340,6 @@ fn refused(token: &str) -> Option<&'static str> {
         "SYNCHRONIZED" | "SYNC" => Some(
             "SYNCHRONIZED inserts compiler-chosen slack bytes, so the offsets in the \
                   copybook are no longer the offsets in the file",
-        ),
-        "SIGN" => Some(
-            "an explicit SIGN clause moves or separates the sign; only the default \
-                        trailing overpunch is decoded",
         ),
         "DEPENDING" => Some(
             "OCCURS DEPENDING ON makes the record variable-length in a way the \
@@ -421,6 +419,7 @@ fn parse_item(statement: &Statement) -> Result<Parsed, ParseError> {
 
     let mut picture = None;
     let mut usage = None;
+    let mut sign = None;
     let mut occurs = None;
     while index < tokens.len() {
         let token = tokens[index].as_str();
@@ -486,6 +485,9 @@ fn parse_item(statement: &Statement) -> Result<Parsed, ParseError> {
                 occurs = Some(count);
                 index += 1;
             }
+            "SIGN" | "LEADING" | "TRAILING" => {
+                (sign, index) = sign_clause(&tokens, index, name.as_deref())?;
+            }
             other if usage_of(other).is_some() => {
                 usage = usage_of(other);
                 index += 1;
@@ -513,9 +515,52 @@ fn parse_item(statement: &Statement) -> Result<Parsed, ParseError> {
         name,
         picture,
         usage,
+        sign,
         occurs,
         conditions: Vec::new(),
     }))
+}
+
+/// Read `[SIGN [IS]] LEADING|TRAILING [SEPARATE [CHARACTER]]` and return it
+/// with the index of the token after it.
+fn sign_clause(
+    tokens: &[String],
+    start: usize,
+    name: Option<&str>,
+) -> Result<(Option<Sign>, usize), ParseError> {
+    let at = |index: usize| tokens.get(index).map(String::as_str);
+    let mut index = start;
+    if at(index) == Some("SIGN") {
+        index += 1;
+        if at(index) == Some("IS") {
+            index += 1;
+        }
+    }
+    let leading = match at(index) {
+        Some("LEADING") => true,
+        Some("TRAILING") => false,
+        _ => {
+            return Err(ParseError::invalid(format!(
+                "SIGN clause of {:?} says neither LEADING nor TRAILING",
+                name.unwrap_or("FILLER")
+            )));
+        }
+    };
+    index += 1;
+    let separate = at(index) == Some("SEPARATE");
+    if separate {
+        index += 1;
+        if at(index) == Some("CHARACTER") {
+            index += 1;
+        }
+    }
+    let sign = match (leading, separate) {
+        (true, true) => Sign::LeadingSeparate,
+        (true, false) => Sign::LeadingOverpunch,
+        (false, true) => Sign::TrailingSeparate,
+        (false, false) => Sign::TrailingOverpunch,
+    };
+    Ok((Some(sign), index))
 }
 
 /// Step over the literal of a data item's `VALUE` clause, returning the index
@@ -664,8 +709,10 @@ fn unquote(literal: &str) -> String {
 
 /// Whether a token in the name position is really the start of a clause.
 fn is_clause_keyword(token: &str) -> bool {
-    matches!(token, "PIC" | "PICTURE" | "USAGE" | "OCCURS" | "REDEFINES")
-        || usage_of(token).is_some()
+    matches!(
+        token,
+        "PIC" | "PICTURE" | "USAGE" | "OCCURS" | "REDEFINES" | "SIGN" | "LEADING" | "TRAILING"
+    ) || usage_of(token).is_some()
         || ignorable(token)
         || refused(token).is_some()
 }
@@ -676,12 +723,12 @@ fn is_clause_keyword(token: &str) -> bool {
 /// it. An item may restate it, and may not contradict it.
 fn usage_in_force(
     item: &Item,
-    groups: &[(u8, String, Option<Usage>)],
+    groups: &[(u8, String, Option<Usage>, Option<Sign>)],
 ) -> Result<Option<Usage>, ParseError> {
     let inherited = groups
         .iter()
         .rev()
-        .find_map(|(_, group, usage)| usage.map(|usage| (group.as_str(), usage)));
+        .find_map(|(_, group, usage, _)| usage.map(|usage| (group.as_str(), usage)));
     if let (Some(own), Some((group, usage))) = (item.usage, inherited)
         && own != usage
     {
@@ -695,10 +742,34 @@ fn usage_in_force(
     Ok(item.usage.or(inherited.map(|(_, usage)| usage)))
 }
 
+/// Where an item keeps its sign: its own `SIGN` clause, or the one of the
+/// innermost group that has one.
+///
+/// A clause on a group is for the signed `DISPLAY` numerics under it and says
+/// nothing of the other items. On an item that is none it is a mistake.
+fn sign_in_force(
+    item: &Item,
+    groups: &[(u8, String, Option<Usage>, Option<Sign>)],
+    described: &Described,
+) -> Result<Option<Sign>, ParseError> {
+    if described.signed_display {
+        let inherited = groups.iter().rev().find_map(|(_, _, _, sign)| *sign);
+        return Ok(item.sign.or(inherited));
+    }
+    if item.sign.is_some() {
+        return Err(ParseError::invalid(format!(
+            "item {:?} has a SIGN clause but is not a signed DISPLAY numeric: its picture needs \
+             an S, and its usage has to be DISPLAY",
+            item.name.as_deref().unwrap_or("FILLER")
+        )));
+    }
+    Ok(None)
+}
+
 /// The dotted path of `leaf` under the open group items, outermost first.
-fn qualified(groups: &[(u8, String, Option<Usage>)], leaf: &str) -> String {
+fn qualified(groups: &[(u8, String, Option<Usage>, Option<Sign>)], leaf: &str) -> String {
     let mut path = String::new();
-    for (_, group, _) in groups {
+    for (_, group, _, _) in groups {
         path.push_str(group);
         path.push('.');
     }
@@ -717,16 +788,16 @@ fn flatten(
     group_conditions: &mut Vec<GroupCondition>,
 ) -> Result<(), ParseError> {
     // The group items currently open, innermost last, as (level, name,
-    // usage). A group's usage is the one in force under it: its own, or the
+    // usage, sign). A group's usage is the one in force under it: its own, or the
     // one it inherited.
-    let mut groups: Vec<(u8, String, Option<Usage>)> = Vec::new();
+    let mut groups: Vec<(u8, String, Option<Usage>, Option<Sign>)> = Vec::new();
     // The record so far, checked before each expansion rather than after the
     // whole record, so a copybook of OCCURS items cannot allocate millions of
     // fields before validation gets to see their sum.
     let mut record_bytes: u64 = 0;
     let mut conditions = ConditionWeight::default();
     for (index, item) in items.iter().enumerate() {
-        groups.retain(|(level, _, _)| *level < item.level);
+        groups.retain(|(level, _, _, _)| *level < item.level);
         let usage = usage_in_force(item, &groups)?;
         let label = item.name.clone().unwrap_or_else(|| "FILLER".to_string());
         let is_group = items
@@ -759,7 +830,7 @@ fn flatten(
             }
             // Children are emitted by their own iteration; a group contributes
             // no bytes of its own, only a segment of their path.
-            groups.push((item.level, label, usage));
+            groups.push((item.level, label, usage, item.sign));
             continue;
         }
         let Some(picture) = item.picture.as_deref() else {
@@ -773,10 +844,13 @@ fn flatten(
             usage.unwrap_or(Usage::Display),
             item.name.as_deref(),
         )?;
-        let kind = if item.name.is_none() {
-            FieldKind::Skip
+        let sign = sign_in_force(item, &groups, &described)?;
+        let size = described.size + sign.map_or(0, Sign::width);
+        // A filler takes the room of its sign, and has no other use for it.
+        let (kind, sign) = if item.name.is_none() {
+            (FieldKind::Skip, None)
         } else {
-            described.kind
+            (described.kind, sign)
         };
         // A filler has no name to qualify and cannot be referred to, so it has
         // no path either; its width is still declared, and the gap it leaves
@@ -792,7 +866,7 @@ fn flatten(
         // index is a number again rather than something to parse back out of
         // a column name.
         let occurrences = item.occurs.unwrap_or(1);
-        record_bytes += u64::from(described.size) * u64::from(occurrences);
+        record_bytes += u64::from(size) * u64::from(occurrences);
         if record_bytes > u64::from(MAX_RECORD_BYTES) {
             return Err(ParseError::unsupported(format!(
                 "the record reaches {record_bytes} bytes at {label:?}; this build decodes \
@@ -813,9 +887,10 @@ fn flatten(
                 Some(name) => name.clone(),
             };
             out.push(RawField {
-                size: described.size,
+                size,
                 kind,
                 scale: described.scale,
+                sign,
                 picture: picture.to_string(),
                 offset: None,
                 declaration: Declaration {
@@ -893,6 +968,9 @@ struct Described {
     size: u32,
     /// Implied decimal digits.
     scale: u32,
+    /// Whether it is a signed `DISPLAY` numeric, the kind a `SIGN` clause is
+    /// for.
+    signed_display: bool,
 }
 
 /// Expand a picture clause into its symbol run, resolving `(n)` repeats.
@@ -994,6 +1072,7 @@ fn describe_character(
         kind: FieldKind::Text,
         size: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
         scale: 0,
+        signed_display: false,
     })
 }
 
@@ -1056,11 +1135,13 @@ fn describe_numeric(
             kind: FieldKind::ZonedDecimal,
             size: digits,
             scale,
+            signed_display: signed,
         }),
         Usage::Packed => Ok(Described {
             kind: FieldKind::PackedDecimal,
             size: digits / 2 + 1,
             scale,
+            signed_display: false,
         }),
         Usage::Binary => {
             let size = match digits {
@@ -1078,7 +1159,12 @@ fn describe_numeric(
             } else {
                 FieldKind::UnsignedInteger
             };
-            Ok(Described { kind, size, scale })
+            Ok(Described {
+                kind,
+                size,
+                scale,
+                signed_display: false,
+            })
         }
     }
 }

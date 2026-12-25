@@ -350,3 +350,94 @@ fn malformed_json_is_invalid_argument_not_a_panic() {
     .unwrap_err();
     assert!(matches!(err, ParseError::Invalid(_)), "got {err:?}");
 }
+
+/// A layout of one field.
+fn one_field(field: pb::EbcdicField) -> pb::ParseOptions {
+    pb::ParseOptions {
+        layout_source: Some(pb::parse_options::LayoutSource::Layout(pb::EbcdicLayout {
+            records: vec![pb::EbcdicRecordLayout {
+                fields: vec![field],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_sign_position_is_read_from_both_flat_forms_and_echoed() {
+    for (sign, json) in [
+        (pb::SignPosition::TrailingOverpunch, "trailing_overpunch"),
+        (pb::SignPosition::LeadingOverpunch, "leading_overpunch"),
+        (pb::SignPosition::LeadingSeparate, "leading_separate"),
+        (pb::SignPosition::TrailingSeparate, "trailing_separate"),
+    ] {
+        let from_proto = resolve(&one_field(pb::EbcdicField {
+            name: "A".into(),
+            size: 6,
+            r#type: pb::FieldType::ZonedDecimal as i32,
+            sign: sign as i32,
+            ..Default::default()
+        }))
+        .expect("the protobuf form resolves");
+        let json = format!(
+            r#"{{"records":[{{"fields":[
+                {{"name":"A","size":6,"type":"zoned_decimal","sign":"{json}"}}]}}]}}"#
+        );
+        let from_json = resolve(&pb::ParseOptions {
+            layout_source: Some(pb::parse_options::LayoutSource::LayoutJson(
+                json.into_bytes(),
+            )),
+            ..Default::default()
+        })
+        .expect("the JSON form resolves");
+        assert_eq!(from_proto.records, from_json.records);
+        let info = from_proto.to_layout_info("cp037");
+        assert_eq!(info.records[0].fields[0].sign(), sign);
+    }
+}
+
+#[test]
+fn a_sign_position_that_cannot_be_is_refused_by_name() {
+    let field = |kind: pb::FieldType, size, scale, sign| pb::EbcdicField {
+        name: "AMOUNT".into(),
+        size,
+        r#type: kind as i32,
+        scale,
+        sign,
+        ..Default::default()
+    };
+    let separate = pb::SignPosition::LeadingSeparate as i32;
+    for kind in [
+        pb::FieldType::String,
+        pb::FieldType::PackedDecimal,
+        pb::FieldType::Integer,
+        pb::FieldType::Skip,
+    ] {
+        let err = resolve(&one_field(field(kind, 4, 0, separate))).unwrap_err();
+        assert!(
+            matches!(&err, ParseError::Invalid(m) if m.contains("AMOUNT") && m.contains("zoned")),
+            "{kind:?}: {err:?}"
+        );
+    }
+    let zoned = pb::FieldType::ZonedDecimal;
+    // One byte is the sign, so the other three are all the digits there are.
+    assert!(resolve(&one_field(field(zoned, 4, 3, separate))).is_ok());
+    for (size, scale, needle) in [(4, 4, "at most 3 digits"), (1, 0, "no digit")] {
+        let err = resolve(&one_field(field(zoned, size, scale, separate))).unwrap_err();
+        assert!(
+            matches!(&err, ParseError::Invalid(m) if m.contains("AMOUNT") && m.contains(needle)),
+            "{size} {scale}: {err:?}"
+        );
+    }
+    // The widest number, and one digit more.
+    assert!(resolve(&one_field(field(zoned, 38, 0, separate))).is_ok());
+    for (size, sign) in [(39, separate), (38, 0), (4, 99)] {
+        let err = resolve(&one_field(field(zoned, size, 0, sign))).unwrap_err();
+        assert!(
+            matches!(&err, ParseError::Unsupported(m) if m.contains("AMOUNT")),
+            "{size} {sign}: {err:?}"
+        );
+    }
+}

@@ -1,6 +1,6 @@
 use super::compile;
 use crate::error::ParseError;
-use crate::layout::{ConditionName, ConditionValue, FieldKind, GroupCondition};
+use crate::layout::{ConditionName, ConditionValue, FieldKind, GroupCondition, Sign};
 
 /// The worked example from the README, in fixed-format columns.
 const CUSTOMER: &str = "\
@@ -573,10 +573,6 @@ fn unsupported_clauses_are_unimplemented_and_name_themselves() {
         ("01 REC.\n05 A PIC S9(4) COMP-5.\n", "COMP-5"),
         ("01 REC.\n05 A PIC S9(4) COMP SYNC.\n", "SYNCHRONIZED"),
         (
-            "01 REC.\n05 A PIC S9(4) SIGN IS LEADING SEPARATE.\n",
-            "SIGN",
-        ),
-        (
             "01 REC.\n05 N PIC 9(3).\n05 T PIC X(2) OCCURS 3 DEPENDING ON N.\n",
             "DEPENDING",
         ),
@@ -651,4 +647,95 @@ fn the_identification_area_past_column_72_is_not_code() {
     let record = &compile(&line).unwrap().records[0];
     assert_eq!(record.name, "REC");
     assert_eq!(record.fields.len(), 1);
+}
+
+/// Name, size, type and sign position of every field.
+fn signs(source: &str) -> Vec<(String, u32, FieldKind, Option<Sign>)> {
+    compile(source).expect("compiles").records[0]
+        .fields
+        .iter()
+        .map(|f| (f.name.clone(), f.size, f.kind, f.sign))
+        .collect()
+}
+
+#[test]
+fn a_sign_clause_says_where_the_sign_is_and_how_wide_the_field() {
+    for (clause, size, sign) in [
+        (
+            "SIGN IS LEADING SEPARATE CHARACTER",
+            6,
+            Sign::LeadingSeparate,
+        ),
+        ("SIGN LEADING SEPARATE", 6, Sign::LeadingSeparate),
+        ("LEADING SEPARATE", 6, Sign::LeadingSeparate),
+        ("SIGN IS TRAILING SEPARATE", 6, Sign::TrailingSeparate),
+        ("SIGN LEADING", 5, Sign::LeadingOverpunch),
+        ("SIGN IS TRAILING", 5, Sign::TrailingOverpunch),
+        ("TRAILING", 5, Sign::TrailingOverpunch),
+    ] {
+        // Before and after the picture, and with other clauses around it.
+        for source in [
+            format!("01 REC.\n05 A PIC S9(3)V99 {clause}.\n"),
+            format!("01 REC.\n05 A {clause} PIC S9(3)V99.\n"),
+            format!("01 REC.\n05 A VALUE ZERO {clause} USAGE DISPLAY PIC S9(3)V99.\n"),
+        ] {
+            assert_eq!(
+                signs(&source),
+                [("A".to_string(), size, FieldKind::ZonedDecimal, Some(sign))],
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_sign_clause_on_a_group_is_for_the_signed_display_items_under_it() {
+    let source = "01 REC SIGN LEADING SEPARATE.\n\
+                  05 A PIC S9(4).\n\
+                  05 NAME PIC X(4).\n\
+                  05 COUNT-U PIC 9(4).\n\
+                  05 PACKED PIC S9(5) COMP-3.\n\
+                  05 INNER SIGN TRAILING.\n\
+                  10 B PIC S9(4).\n\
+                  10 C PIC S9(4) SIGN TRAILING SEPARATE.\n\
+                  05 D PIC S9(2) OCCURS 2.\n\
+                  05 FILLER PIC S9(4).\n";
+    let zoned = FieldKind::ZonedDecimal;
+    let expected = [
+        ("A", 5, zoned, Some(Sign::LeadingSeparate)),
+        ("NAME", 4, FieldKind::Text, None),
+        ("COUNT-U", 4, zoned, None),
+        ("PACKED", 3, FieldKind::PackedDecimal, None),
+        ("B", 4, zoned, Some(Sign::TrailingOverpunch)),
+        ("C", 5, zoned, Some(Sign::TrailingSeparate)),
+        ("D(1)", 3, zoned, Some(Sign::LeadingSeparate)),
+        ("D(2)", 3, zoned, Some(Sign::LeadingSeparate)),
+        // Skipped, sign and all.
+        ("", 5, FieldKind::Skip, None),
+    ]
+    .map(|(name, size, kind, sign)| (name.to_string(), size, kind, sign));
+    assert_eq!(signs(source), expected);
+}
+
+#[test]
+fn a_sign_clause_where_there_is_no_such_sign_is_invalid() {
+    for (item, needle) in [
+        ("PIC S9(4) COMP-3 SIGN LEADING", "not a signed DISPLAY"),
+        (
+            "PIC S9(4) COMP SIGN TRAILING SEPARATE",
+            "not a signed DISPLAY",
+        ),
+        ("PIC 9(4) SIGN LEADING SEPARATE", "not a signed DISPLAY"),
+        ("PIC X(4) SIGN LEADING", "not a signed DISPLAY"),
+        ("PIC S9(4) SIGN", "neither LEADING nor TRAILING"),
+        ("PIC S9(4) SIGN IS SEPARATE", "neither LEADING nor TRAILING"),
+        ("PIC S9(4) SEPARATE", "unrecognized clause"),
+    ] {
+        let source = format!("01 REC.\n05 A {item}.\n");
+        let err = compile(&source).unwrap_err();
+        assert!(
+            matches!(&err, ParseError::Invalid(m) if m.contains(needle)),
+            "{source}: {err:?}"
+        );
+    }
 }

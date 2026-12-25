@@ -11,8 +11,11 @@
 //! The rules match Docling's `_FieldDecoder` so the same bytes and the same
 //! layout produce the same values through either implementation.
 
+use std::ops::Range;
+
 use crate::codec::Codec;
 use crate::error::ParseError;
+use crate::layout::Sign;
 
 /// Sign nibbles that mean negative.
 ///
@@ -30,7 +33,8 @@ const NEGATIVE_SIGNS: [u8; 2] = [0x0b, 0x0d];
 /// accident.
 pub const MAX_PACKED_BYTES: u32 = 19;
 
-/// Widest zoned field the decoder accepts, in bytes, one digit per byte.
+/// Widest zoned field the decoder accepts, in bytes, one digit per byte. A
+/// separate sign comes on top.
 pub const MAX_ZONED_BYTES: u32 = 37;
 
 /// Widest binary field the decoder accepts, in bytes.
@@ -166,77 +170,135 @@ const BLANK: u8 = 0x40;
 /// The zone nibble of an unsigned zoned digit, `0xf0`..`0xf9`.
 const DIGIT_ZONE: u8 = 0x0f;
 
+/// `+` and `-`, the same bytes in every EBCDIC code page.
+const PLUS: u8 = 0x4e;
+const MINUS: u8 = 0x60;
+
 /// Decode a zoned decimal (signed `USAGE DISPLAY` numeric): one digit in the
-/// low nibble of every byte, the sign overpunched into the zone nibble of the
-/// last byte.
+/// low nibble of every byte, and the sign where `sign` says: overpunched into
+/// the zone nibble of the last or the first digit, or a `+` or `-` of its own
+/// behind or in front of them.
 ///
-/// Both nibbles of every byte are checked. The leading bytes must be digits
-/// with the `0xf` zone, and the last byte a digit under a sign zone
-/// (`0xa`..`0xf`, the same nibbles a packed field signs with). Checking only
-/// the low nibbles would read text as numbers: EBCDIC `A`..`I` and `J`..`R`
-/// are `0xc1`..`0xc9` and `0xd1`..`0xd9`, so a layout that has drifted onto a
+/// Both nibbles of every byte are checked. A digit without a sign must have
+/// the `0xf` zone, and the one with the sign a sign zone (`0xa`..`0xf`, the
+/// same nibbles a packed field signs with). Checking only the low nibbles
+/// would read text as numbers: EBCDIC `A`..`I` and `J`..`R` are
+/// `0xc1`..`0xc9` and `0xd1`..`0xd9`, so a layout that has drifted onto a
 /// name column would come back as a column of plausible integers.
 ///
 /// Blanks are the one thing accepted beside digits, because they are what an
 /// unwritten field looks like on tape: leading blanks in front of digits pad
 /// the number and count as zeros, and a field of nothing but blanks is zero.
 /// [`is_blank`] tells that zero from a stored one. A blank after a digit is
-/// refused, since `7` followed by a blank could be 7 or 70.
+/// refused, since `7` followed by a blank could be 7 or 70, and so is one
+/// where the sign belongs, since the number could be either.
 ///
 /// # Errors
 ///
-/// [`ParseError::Invalid`] when the field is empty, or a byte is neither a
-/// zoned digit nor leading blank padding.
-pub fn decode_zoned(bytes: &[u8]) -> Result<i128, ParseError> {
-    if bytes.is_empty() {
+/// [`ParseError::Invalid`] when the field has no digit, or a byte is neither a
+/// zoned digit nor leading blank padding, or a separate sign is neither `+`
+/// nor `-`.
+pub fn decode_zoned(bytes: &[u8], sign: Sign) -> Result<i128, ParseError> {
+    let end = bytes.len();
+    if end <= sign.width() as usize {
         return Err(ParseError::invalid(
-            "a zoned decimal field needs at least one byte",
+            "a zoned decimal field needs at least one byte for a digit",
         ));
     }
     if is_blank(bytes) {
         return Ok(0);
     }
-    let last = bytes.len() - 1;
-    let mut value: i128 = 0;
-    let mut padding = true;
-    for (index, &byte) in bytes.iter().enumerate() {
-        if padding && byte == BLANK && index != last {
-            continue;
+    let last = end - 1;
+    let (value, negative) = match sign {
+        Sign::TrailingOverpunch => {
+            let value = digits(0, bytes, padding(bytes, 0..last)..last)?;
+            let digit = overpunched_digit(bytes, last)?;
+            (
+                value * 10 + digit,
+                NEGATIVE_SIGNS.contains(&(bytes[last] >> 4)),
+            )
         }
-        padding = false;
-        let zone = byte >> 4;
-        let digit = byte & 0x0f;
+        Sign::LeadingOverpunch => {
+            let digit = overpunched_digit(bytes, 0)?;
+            let value = digits(digit, bytes, 1..end)?;
+            (value, NEGATIVE_SIGNS.contains(&(bytes[0] >> 4)))
+        }
+        // The last digit cannot be padding: a sign alone is no number.
+        Sign::LeadingSeparate => {
+            let negative = separate_sign(bytes, 0)?;
+            let value = digits(0, bytes, padding(bytes, 1..last)..end)?;
+            (value, negative)
+        }
+        Sign::TrailingSeparate => {
+            let negative = separate_sign(bytes, last)?;
+            let value = digits(0, bytes, padding(bytes, 0..last - 1)..last)?;
+            (value, negative)
+        }
+    };
+    Ok(if negative { -value } else { value })
+}
+
+/// Where the blanks at the start of `range` end.
+fn padding(bytes: &[u8], range: Range<usize>) -> usize {
+    let start = range.start;
+    start
+        + bytes[range]
+            .iter()
+            .take_while(|&&byte| byte == BLANK)
+            .count()
+}
+
+/// `value` followed by the digits of `range`, which have no sign.
+fn digits(mut value: i128, bytes: &[u8], range: Range<usize>) -> Result<i128, ParseError> {
+    let start = range.start;
+    for (index, &byte) in bytes[range].iter().enumerate() {
+        let digit = byte.wrapping_sub(DIGIT_ZONE << 4);
         if digit > 9 {
-            return Err(ParseError::invalid(format!(
-                "zoned decimal digit {index} is 0x{digit:x}, not a digit (bytes {})",
-                hex(bytes)
-            )));
-        }
-        let zone_fits = if index == last {
-            zone >= 0x0a
-        } else {
-            zone == DIGIT_ZONE
-        };
-        if !zone_fits {
-            let expected = if index == last {
-                "a sign zone (0xa to 0xf)"
-            } else {
-                "the digit zone 0xf"
-            };
-            return Err(ParseError::invalid(format!(
-                "zoned decimal byte {index} is 0x{byte:02x}, whose zone 0x{zone:x} is not \
-                 {expected}, so the field holds something other than a number (bytes {})",
-                hex(bytes)
-            )));
+            return Err(not_a_digit(bytes, start + index, "the digit zone 0xf"));
         }
         value = value * 10 + i128::from(digit);
     }
-    let sign = bytes[last] >> 4;
-    Ok(if NEGATIVE_SIGNS.contains(&sign) {
-        -value
-    } else {
-        value
-    })
+    Ok(value)
+}
+
+/// The digit of the byte that also has the sign.
+fn overpunched_digit(bytes: &[u8], index: usize) -> Result<i128, ParseError> {
+    let (zone, digit) = (bytes[index] >> 4, bytes[index] & 0x0f);
+    if zone < 0x0a || digit > 9 {
+        return Err(not_a_digit(bytes, index, "a sign zone (0xa to 0xf)"));
+    }
+    Ok(i128::from(digit))
+}
+
+/// Whether the `+` or `-` at `index` is a `-`.
+fn separate_sign(bytes: &[u8], index: usize) -> Result<bool, ParseError> {
+    match bytes[index] {
+        PLUS => Ok(false),
+        MINUS => Ok(true),
+        byte => Err(ParseError::invalid(format!(
+            "zoned decimal byte {index} is 0x{byte:02x}, neither the + (0x4e) nor the - (0x60) of \
+             a separate sign (bytes {})",
+            hex(bytes)
+        ))),
+    }
+}
+
+/// The error for the byte at `index`, which is no digit in the zone `expected`.
+#[cold]
+fn not_a_digit(bytes: &[u8], index: usize, expected: &str) -> ParseError {
+    let byte = bytes[index];
+    let (zone, digit) = (byte >> 4, byte & 0x0f);
+    if digit > 9 {
+        return ParseError::invalid(format!(
+            "zoned decimal digit {index} is 0x{digit:x}, not a digit (bytes {})",
+            hex(bytes)
+        ));
+    }
+    ParseError::invalid(format!(
+        "zoned decimal byte {index} is 0x{byte:02x}, whose zone 0x{zone:x} is not {expected}, so \
+         the field holds something other than a number (bytes {})",
+        hex(bytes)
+    ))
 }
 
 /// Whether a field holds nothing but EBCDIC blanks.
@@ -300,8 +362,8 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        FieldValue, decode_binary, decode_packed, decode_text, decode_zoned, is_blank,
-        render_decimal,
+        FieldValue, MAX_ZONED_BYTES, Sign, decode_binary, decode_packed, decode_text, decode_zoned,
+        is_blank, render_decimal,
     };
     use crate::codec::Codec;
     use crate::error::ParseError;
@@ -373,22 +435,22 @@ mod tests {
         // EBCDIC "12345" is f1 f2 f3 f4 f5; the negative form overpunches the
         // last zone to 0xd.
         assert_eq!(
-            decode_zoned(&[0xf1, 0xf2, 0xf3, 0xf4, 0xf5]).unwrap(),
+            decode_zoned(&[0xf1, 0xf2, 0xf3, 0xf4, 0xf5], Sign::TrailingOverpunch).unwrap(),
             12_345
         );
         assert_eq!(
-            decode_zoned(&[0xf1, 0xf2, 0xf3, 0xf4, 0xd5]).unwrap(),
+            decode_zoned(&[0xf1, 0xf2, 0xf3, 0xf4, 0xd5], Sign::TrailingOverpunch).unwrap(),
             -12_345
         );
         assert_eq!(
-            decode_zoned(&[0xf1, 0xf2, 0xf3, 0xf4, 0xc5]).unwrap(),
+            decode_zoned(&[0xf1, 0xf2, 0xf3, 0xf4, 0xc5], Sign::TrailingOverpunch).unwrap(),
             12_345
         );
     }
 
     #[test]
     fn zoned_decimal_rejects_a_non_decimal_digit() {
-        let err = decode_zoned(&[0xf1, 0xfa]).unwrap_err();
+        let err = decode_zoned(&[0xf1, 0xfa], Sign::TrailingOverpunch).unwrap_err();
         let ParseError::Invalid(message) = &err else {
             panic!("got {err:?}")
         };
@@ -412,13 +474,13 @@ mod tests {
             // A last byte with no sign or digit zone.
             &[0xf1, 0x92],
         ] {
-            let err = decode_zoned(bytes).unwrap_err();
+            let err = decode_zoned(bytes, Sign::TrailingOverpunch).unwrap_err();
             let ParseError::Invalid(message) = &err else {
                 panic!("{bytes:02x?} is the caller's problem, got {err:?}")
             };
             assert!(message.contains("zone"), "{bytes:02x?}: {message}");
         }
-        let err = decode_zoned(&[0xc1, 0xc2]).unwrap_err();
+        let err = decode_zoned(&[0xc1, 0xc2], Sign::TrailingOverpunch).unwrap_err();
         let ParseError::Invalid(message) = &err else {
             panic!("got {err:?}")
         };
@@ -429,19 +491,103 @@ mod tests {
     #[test]
     fn zoned_decimal_reads_every_sign_zone_on_the_last_byte() {
         // c0 and d0 are the overpunched zeros, printed as `{` and `}`.
-        assert_eq!(decode_zoned(&[0xf1, 0xc0]).unwrap(), 10);
-        assert_eq!(decode_zoned(&[0xf1, 0xd0]).unwrap(), -10);
+        assert_eq!(
+            decode_zoned(&[0xf1, 0xc0], Sign::TrailingOverpunch).unwrap(),
+            10
+        );
+        assert_eq!(
+            decode_zoned(&[0xf1, 0xd0], Sign::TrailingOverpunch).unwrap(),
+            -10
+        );
         // The alternates, as for packed: a and e positive, b negative.
-        assert_eq!(decode_zoned(&[0xf1, 0xa2]).unwrap(), 12);
-        assert_eq!(decode_zoned(&[0xf1, 0xe2]).unwrap(), 12);
-        assert_eq!(decode_zoned(&[0xf1, 0xb2]).unwrap(), -12);
+        assert_eq!(
+            decode_zoned(&[0xf1, 0xa2], Sign::TrailingOverpunch).unwrap(),
+            12
+        );
+        assert_eq!(
+            decode_zoned(&[0xf1, 0xe2], Sign::TrailingOverpunch).unwrap(),
+            12
+        );
+        assert_eq!(
+            decode_zoned(&[0xf1, 0xb2], Sign::TrailingOverpunch).unwrap(),
+            -12
+        );
         // A one-byte field is all sign byte.
-        assert_eq!(decode_zoned(&[0xd5]).unwrap(), -5);
+        assert_eq!(decode_zoned(&[0xd5], Sign::TrailingOverpunch).unwrap(), -5);
+    }
+
+    #[test]
+    fn zoned_decimal_reads_the_sign_where_the_layout_puts_it() {
+        for (bytes, sign, value) in [
+            (&[0xf1, 0xf2, 0xd3][..], Sign::TrailingOverpunch, -123),
+            (&[0xd1, 0xf2, 0xf3], Sign::LeadingOverpunch, -123),
+            (&[0xc1, 0xf2, 0xf3], Sign::LeadingOverpunch, 123),
+            (&[0xf1, 0xf2, 0xf3], Sign::LeadingOverpunch, 123),
+            (&[0xd5], Sign::LeadingOverpunch, -5),
+            (&[0x60, 0xf1, 0xf2, 0xf3], Sign::LeadingSeparate, -123),
+            (&[0x4e, 0xf1, 0xf2, 0xf3], Sign::LeadingSeparate, 123),
+            (&[0xf1, 0xf2, 0xf3, 0x60], Sign::TrailingSeparate, -123),
+            (&[0xf1, 0xf2, 0xf3, 0x4e], Sign::TrailingSeparate, 123),
+            // Blanks pad the digits, not the sign.
+            (&[0x60, 0x40, 0xf2, 0xf3], Sign::LeadingSeparate, -23),
+            (&[0x40, 0xf2, 0xf3, 0x60], Sign::TrailingSeparate, -23),
+            (&[0x40, 0x40, 0x40], Sign::LeadingOverpunch, 0),
+            (&[0x40, 0x40, 0x40], Sign::LeadingSeparate, 0),
+            (&[0x40, 0x40, 0x40], Sign::TrailingSeparate, 0),
+        ] {
+            assert_eq!(
+                decode_zoned(bytes, sign).unwrap(),
+                value,
+                "{bytes:02x?} {sign:?}"
+            );
+        }
+        // The widest there is, and its sign.
+        let mut widest = vec![0xf9; MAX_ZONED_BYTES as usize];
+        widest.insert(0, 0x60);
+        assert_eq!(
+            decode_zoned(&widest, Sign::LeadingSeparate).unwrap(),
+            -(10_i128.pow(MAX_ZONED_BYTES) - 1)
+        );
+    }
+
+    #[test]
+    fn zoned_decimal_refuses_a_sign_that_is_not_where_the_layout_puts_it() {
+        for (bytes, sign, needle) in [
+            // The other end's overpunch, and a sign that is no part of the
+            // digits under the overpunched rules.
+            (&[0xf1, 0xf2, 0xd3][..], Sign::LeadingOverpunch, "byte 2"),
+            (&[0xd1, 0xf2, 0xf3], Sign::TrailingOverpunch, "byte 0"),
+            (&[0x60, 0xf2, 0xf3], Sign::TrailingOverpunch, "byte 0"),
+            (&[0x60, 0xf2, 0xf3], Sign::LeadingOverpunch, "byte 0"),
+            // No sign at all, a blank for one, and the sign at the other end.
+            (&[0xf1, 0xf2, 0xf3], Sign::LeadingSeparate, "neither the +"),
+            (&[0x40, 0xf2, 0xf3], Sign::LeadingSeparate, "neither the +"),
+            (&[0xf2, 0xf3, 0x40], Sign::TrailingSeparate, "neither the +"),
+            (&[0x60, 0xf2, 0xf3], Sign::TrailingSeparate, "neither the +"),
+            (&[0x40, 0xf2, 0xf3], Sign::LeadingOverpunch, "byte 0"),
+            // An overpunch beside a separate sign, and a sign without digits.
+            (&[0x60, 0xf2, 0xd3], Sign::LeadingSeparate, "byte 2"),
+            (&[0xf2, 0xd3, 0x4e], Sign::TrailingSeparate, "byte 1"),
+            (&[0x4e, 0x40, 0x40], Sign::LeadingSeparate, "byte 2"),
+            (&[0x4e], Sign::LeadingSeparate, "one byte for a digit"),
+            (&[0x4e], Sign::TrailingSeparate, "one byte for a digit"),
+            (&[], Sign::TrailingSeparate, "one byte for a digit"),
+            (&[], Sign::LeadingOverpunch, "one byte for a digit"),
+        ] {
+            let err = decode_zoned(bytes, sign).unwrap_err();
+            assert!(
+                matches!(&err, ParseError::Invalid(message) if message.contains(needle)),
+                "{bytes:02x?} {sign:?}: {err:?}"
+            );
+        }
     }
 
     #[test]
     fn an_all_blank_zoned_field_is_zero_and_says_it_was_blank() {
-        assert_eq!(decode_zoned(&[0x40, 0x40, 0x40]).unwrap(), 0);
+        assert_eq!(
+            decode_zoned(&[0x40, 0x40, 0x40], Sign::TrailingOverpunch).unwrap(),
+            0
+        );
         assert!(is_blank(&[0x40, 0x40, 0x40]));
         assert!(!is_blank(&[0x40, 0x40, 0xf0]));
         assert!(!is_blank(&[0xf0]));
@@ -452,7 +598,10 @@ mod tests {
     fn zoned_decimal_reads_blank_padding_as_zero_like_cobol_does() {
         // 0x40 is the EBCDIC space; its low nibble is zero. A blank-filled
         // numeric is what an unwritten field looks like on tape.
-        assert_eq!(decode_zoned(&[0x40, 0x40, 0xf7]).unwrap(), 7);
+        assert_eq!(
+            decode_zoned(&[0x40, 0x40, 0xf7], Sign::TrailingOverpunch).unwrap(),
+            7
+        );
     }
 
     #[test]

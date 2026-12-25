@@ -147,7 +147,7 @@ Types survive. There is no JSON blob and no float anywhere on the value path.
 |---|---|
 | `STRING` (`PIC X`, `PIC A`) | `text`, decoded with the code page, controls stripped, trimmed |
 | `PACKED_DECIMAL` (`COMP-3`) | `integer` at scale 0, else `Decimal` |
-| `ZONED_DECIMAL` (signed `DISPLAY`) | `integer` at scale 0, else `Decimal`; `blank` is set when the field held only EBCDIC blanks and so reads as zero |
+| `ZONED_DECIMAL` (signed `DISPLAY`) | `integer` at scale 0, else `Decimal`; the sign is read where `sign` says, on the last digit unless set; `blank` is set when the field held only EBCDIC blanks and so reads as zero |
 | `INTEGER` / `UNSIGNED_INTEGER` (`COMP`, `BINARY`) | `integer`, big-endian two's complement |
 | `SKIP` (`FILLER`) | no cell; the bytes are consumed |
 
@@ -372,12 +372,14 @@ DISPLAY`, `COMP-3`/`PACKED-DECIMAL`, `COMP`/`COMP-4`/`BINARY`, a usage written o
 a group item applied to every item under it, `OCCURS n` on an
 elementary item expanded to `NAME(1)` through `NAME(n)`, each expansion keeping
 its one-based index and the name of the item it repeats, `FILLER` and anonymous
-items, the byte-neutral clauses (`VALUE`, `JUSTIFIED`, `BLANK WHEN ZERO`,
+items, the `SIGN` clause in all its forms (first or last digit, or a `+` or `-` in
+a character of its own, which makes the field one byte wider; on a group it is
+for every signed `DISPLAY` item under it), the byte-neutral clauses (`VALUE`, `JUSTIFIED`, `BLANK WHEN ZERO`,
 `GLOBAL`, `EXTERNAL`), and both fixed-format card columns and free format.
 
 Refused, with the reason: `REDEFINES`, level-66 `RENAMES`, `OCCURS DEPENDING
 ON`, `COMP-1`/`COMP-2` (hex float), `COMP-5` (native endianness), `SYNCHRONIZED`
-(compiler-chosen slack bytes), explicit `SIGN` clauses, `POINTER`/`INDEX`,
+(compiler-chosen slack bytes), `POINTER`/`INDEX`,
 numeric-edited and alphanumeric-edited pictures, `P` scaling, `OCCURS` on a
 group, and more than one 01-level record.
 
