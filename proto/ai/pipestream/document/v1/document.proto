@@ -1405,6 +1405,11 @@ message ProvenanceItem {
   // recognizer's probability for one word, an OCR engine's for one line).
   // Unset when the reader gives none: unknown, not zero.
   optional double confidence = 9;
+
+  // Which record of a record-oriented source (a fixed-length mainframe file)
+  // the content was read from: zero-based, and counted over all records that
+  // the collector read, whichever table each went to.
+  optional uint64 record_index = 10;
 }
 
 // LineSpan is a half-open 1-based source line range.
@@ -1987,6 +1992,21 @@ message GraphCell {
   string orig = 4;
   optional ProvenanceItem prov = 5;
   optional RefItem item_ref = 6;
+
+  // For a dimension of an XBRL fact: the part of the fact's context that
+  // the dimension stands in.
+  XbrlContextPart xbrl_context_part = 7;
+}
+
+// XbrlContextPart names the two places where an XBRL context can carry a
+// dimension.
+enum XbrlContextPart {
+  XBRL_CONTEXT_PART_UNSPECIFIED = 0;
+  // The context's `segment`, which narrows down the reporting entity.
+  XBRL_CONTEXT_PART_SEGMENT = 1;
+  // The context's `scenario`, which says what kind of figure it is (actual,
+  // budgeted, restated).
+  XBRL_CONTEXT_PART_SCENARIO = 2;
 }
 
 // GraphLinkLabel defines the type of relationship between cells.
@@ -2504,6 +2524,16 @@ message XmlDocumentMeta {
   optional string dialect = 1;
   // The namespace of the source's root element.
   optional string root_namespace = 2;
+  // The root element's name in the document type declaration
+  // (`<!DOCTYPE name ...>`), when the source has one.
+  optional string doctype_name = 3;
+  // The public identifier of the document type declaration.
+  optional string public_id = 4;
+  // The system identifier of the document type declaration, as written. It
+  // is a record of what the source says: the collector does not fetch it.
+  optional string system_id = 5;
+  // The character encoding that the XML declaration names, as written.
+  optional string encoding = 6;
 }
 
 // IdentifierScheme names the closed identifier schemes on Identifier.

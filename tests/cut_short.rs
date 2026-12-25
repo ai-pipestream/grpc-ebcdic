@@ -221,3 +221,32 @@ fn a_whole_document_has_no_warnings() {
     let (status, document) = parse("HHC01I02", 1, 0, fold());
     assert_eq!((status.warnings, document.warnings), (vec![], vec![]));
 }
+
+/// The number a record has in the file, whichever table its row went to and
+/// however many rows a table lost.
+#[test]
+fn a_row_keeps_the_number_of_its_record() {
+    let numbers = |text, max_records, fold| -> Vec<Vec<Option<u64>>> {
+        let (_, document) = parse(text, 64, max_records, fold);
+        let tables = document.tables.iter();
+        tables
+            .map(|table| {
+                let data = table.data.as_ref().expect("a table has data");
+                data.row_prov.iter().map(|row| row.record_index).collect()
+            })
+            .collect()
+    };
+    // The first entry is the header row, which is no record.
+    assert_eq!(
+        numbers("HHC01I02C03I04", 0, fold()),
+        [vec![None, Some(0), Some(2)], vec![None, Some(1), Some(3)]]
+    );
+    assert_eq!(
+        numbers("HHI01I02C03I04", 0, fold().with_row_cap(1)),
+        [vec![None, Some(2)], vec![None, Some(0)]]
+    );
+    assert_eq!(
+        numbers("HHI01I02C03I04", 3, fold()),
+        [vec![None, Some(2)], vec![None, Some(0), Some(1)]]
+    );
+}

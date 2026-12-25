@@ -82,6 +82,7 @@
 //!   anything this fold did not create. [`integrity_errors`] checks exactly
 //!   that and every fold test runs it.
 
+mod rows;
 mod warnings;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -474,16 +475,7 @@ impl DocumentFold {
             .map(|(column, (text, value))| table_cell(text, value, grid_row, column, false))
             .collect();
         state.grid.push(doc::TableRow { cells });
-        // The record's own extent in the input. A row of a mainframe extract
-        // has no page and no box, and this is the location an auditor of one
-        // actually asks for.
-        state.row_prov.push(doc::ProvenanceItem {
-            byte_range: Some(doc::ByteSpan {
-                start: row.byte_offset,
-                end: row.byte_offset.saturating_add(row.byte_length),
-            }),
-            ..Default::default()
-        });
+        state.row_prov.push(rows::provenance(row));
     }
 
     /// Append the layout description as the document's opening text item.

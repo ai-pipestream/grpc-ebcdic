@@ -207,7 +207,9 @@ what is behind it:
   scaled decimal is not generally representable in binary; the number is for
   the consumer who has to compute rather than display.
 - `row_prov` is one `ProvenanceItem` per grid row carrying the record's
-  `ByteSpan` in the input, which is the only location a record has. The first
+  `ByteSpan` in the input, which is the only location a record has, and its
+  number among all records kept from the input (`record_index`), which the
+  rows alone do not tell once a table lost some or the types are mixed. The first
   entry belongs to the header row, which was built from the copybook rather
   than read from the input, and so carries no location at all.
 
