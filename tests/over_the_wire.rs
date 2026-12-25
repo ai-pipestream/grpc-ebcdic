@@ -97,6 +97,7 @@ async fn a_code_page_that_is_not_there_is_refused_by_name() {
     for (encoding, code) in [
         ("cp939", Code::Unimplemented),
         ("cp274", Code::Unimplemented),
+        ("cp300", Code::Unimplemented),
         ("cp1133", Code::InvalidArgument),
         ("utf-8", Code::InvalidArgument),
     ] {
