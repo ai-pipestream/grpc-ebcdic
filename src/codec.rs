@@ -69,13 +69,15 @@ static ALIASES: &[(&str, u16)] = &[
 /// EBCDIC code pages that this build does not carry: every other page whose
 /// table in ICU, in glibc or in Java has the blank at 0x40 and the digit 1 at
 /// 0xF1. Many shift between one and two bytes for a character, which one table
-/// of 256 cannot express.
+/// of 256 cannot express. The host pages that hold only the two-byte half, whose
+/// blank is 0x4040, are here too: 300, 4396, 16684 (also 20780), 834, 4930, 835,
+/// 837 and 4933.
 static NOT_CARRIED: &[u16] = &[
-    38, 256, 274, 275, 281, 282, 286, 290, 293, 420, 423, 425, 803, 833, 836, 880, 905, 918, 924,
-    930, 931, 933, 935, 937, 939, 1027, 1070, 1079, 1081, 1084, 1097, 1130, 1132, 1137, 1159, 1164,
-    1165, 1166, 1364, 1371, 1377, 1388, 1390, 1399, 4517, 4899, 4971, 5026, 5035, 5123, 5233, 5473,
-    5486, 5495, 8482, 8612, 9030, 9067, 9580, 12712, 13121, 13124, 13218, 13676, 16804, 28709,
-    33058,
+    38, 256, 274, 275, 281, 282, 286, 290, 293, 300, 420, 423, 425, 803, 833, 834, 835, 836, 837,
+    880, 905, 918, 924, 930, 931, 933, 935, 937, 939, 1027, 1070, 1079, 1081, 1084, 1097, 1130,
+    1132, 1137, 1159, 1164, 1165, 1166, 1364, 1371, 1377, 1388, 1390, 1399, 4396, 4517, 4899, 4930,
+    4933, 4971, 5026, 5035, 5123, 5233, 5473, 5486, 5495, 8482, 8612, 9030, 9067, 9580, 12712,
+    13121, 13124, 13218, 13676, 16684, 16804, 20780, 28709, 33058,
 ];
 
 /// A resolved code page, ready to decode field bytes.
@@ -154,7 +156,7 @@ fn normalize(name: &str) -> String {
 /// The number in a normalized name such as `cp037`, `ibm37`, `ccsid1141`,
 /// `csibm1141` or `37`. IANA writes `IBM01141`, so zeros in front do not count.
 fn number(name: &str) -> Option<u16> {
-    let digits = ["csibm", "ibm", "ccsid", "cp"]
+    let digits = ["csibm", "xibm", "ibm", "ccsid", "cp"]
         .iter()
         .find_map(|prefix| name.strip_prefix(prefix))
         .unwrap_or(name);
@@ -478,6 +480,14 @@ mod tests {
         for name in [
             "cp939",
             "IBM-930",
+            // Two bytes for every character.
+            "cp300",
+            "x-IBM300",
+            "IBM-834",
+            "835",
+            "cp837",
+            "ibm-16684",
+            "cp20780",
             "1399",
             "cp274",
             "cp1137",
