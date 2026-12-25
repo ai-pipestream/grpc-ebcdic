@@ -597,3 +597,240 @@ fn wide_packed_values_stay_exact_as_decimals_rather_than_integers() {
     assert_eq!(decimal.scale, 0);
     assert!(decimal.unscaled.is_none(), "no lossy int64 is offered");
 }
+
+/// `body` behind the descriptor word that belongs to it.
+fn with_word(body: &[u8]) -> Vec<u8> {
+    let length = u16::try_from(body.len() + 4).unwrap();
+    let mut out = length.to_be_bytes().to_vec();
+    out.extend([0, 0]);
+    out.extend(body);
+    out
+}
+
+/// A copybook of one five-byte record, read with these descriptor words.
+fn framed_layout(framing: pb::RecordFraming) -> layout::Layout {
+    layout::resolve(&pb::ParseOptions {
+        layout_source: Some(pb::parse_options::LayoutSource::Copybook(
+            "01 R.\n05 CODE PIC X(3).\n05 QTY PIC 9(2).\n".into(),
+        )),
+        record_framing: framing as i32,
+        ..Default::default()
+    })
+    .expect("the copybook compiles")
+}
+
+/// EBCDIC bytes of `text`.
+fn ebcdic(text: &str) -> Vec<u8> {
+    Codec::resolve("cp037").unwrap().encode(text).unwrap()
+}
+
+/// Two blocks with three records, the second with more bytes than its schema,
+/// and zeros at the end of the first block.
+fn blocked_file() -> Vec<u8> {
+    let mut first = with_word(&ebcdic("ABC01"));
+    first.extend(with_word(&ebcdic("DEF02MORE")));
+    first.extend([0; 6]);
+    let mut file = with_word(&first);
+    file.extend(with_word(&with_word(&ebcdic("GHI03"))));
+    file
+}
+
+#[test]
+fn a_blocked_file_reads_the_same_however_it_is_cut_into_chunks() {
+    let file = blocked_file();
+    for chunk in 1..=file.len() {
+        let mut stream = RecordStream::new(framed_layout(pb::RecordFraming::BdwRdw), options());
+        let mut rows = Vec::new();
+        for piece in file.chunks(chunk) {
+            stream.push(piece);
+            rows.extend(drain(&mut stream));
+        }
+        stream.finish_input();
+        assert_eq!(
+            rows.iter()
+                .map(|row| {
+                    let pb::cell::Value::Text(code) = row.cells[0].value.clone().unwrap() else {
+                        panic!("CODE is text");
+                    };
+                    (code, row.cells[1].value.clone().unwrap())
+                })
+                .collect::<Vec<_>>(),
+            [("ABC", 1), ("DEF", 2), ("GHI", 3)]
+                .map(|(code, qty)| (code.to_string(), pb::cell::Value::Integer(qty)))
+        );
+        // A record's extent begins at its own word, behind the block's.
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.byte_offset, row.byte_length, row.undecoded_bytes))
+                .collect::<Vec<_>>(),
+            [(4, 9, 0), (13, 13, 4), (36, 9, 0)]
+        );
+        let status = stream.status().unwrap();
+        assert_eq!(status.bytes_consumed, file.len() as u64);
+        assert_eq!(status.trailing_bytes, 0);
+        assert!(status.warnings.is_empty(), "{:?}", status.warnings);
+    }
+}
+
+#[test]
+fn records_with_descriptor_words_and_no_blocks() {
+    let mut stream = RecordStream::new(framed_layout(pb::RecordFraming::Rdw), options());
+    stream.push(&with_word(&ebcdic("ABC01")));
+    stream.push(&with_word(&ebcdic("DEF02..")));
+    let rows = drain(&mut stream);
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.byte_offset, row.byte_length, row.undecoded_bytes))
+            .collect::<Vec<_>>(),
+        [(0, 9, 0), (9, 11, 2)]
+    );
+    // Zeros are padding only at the end of a block.
+    stream.push(&[0; 4]);
+    let err = stream.next_record().unwrap_err();
+    assert!(
+        matches!(&err, ParseError::Invalid(m) if m.contains("byte 20")),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn a_record_type_is_read_behind_the_descriptor_word() {
+    let record = |name: &str, selector: &str, size| pb::EbcdicRecordLayout {
+        name: name.into(),
+        selector: Some(selector.into()),
+        fields: vec![pb::EbcdicField {
+            name: "TEXT".into(),
+            size,
+            r#type: pb::FieldType::String as i32,
+            ..Default::default()
+        }],
+    };
+    let layout = layout::resolve(&pb::ParseOptions {
+        layout_source: Some(pb::parse_options::LayoutSource::Layout(pb::EbcdicLayout {
+            record_type_field: Some(pb::EbcdicField {
+                name: "KIND".into(),
+                size: 1,
+                r#type: pb::FieldType::String as i32,
+                ..Default::default()
+            }),
+            records: vec![record("HEAD", "H", 2), record("LINE", "L", 6)],
+            ..Default::default()
+        })),
+        record_framing: pb::RecordFraming::BdwRdw as i32,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut block = with_word(&ebcdic("HAB"));
+    block.extend(with_word(&ebcdic("Labcdef")));
+    let mut stream = RecordStream::new(layout, options());
+    stream.push(&with_word(&block));
+    let rows = drain(&mut stream);
+    assert_eq!(
+        rows.iter()
+            .map(|row| (
+                row.record_type.as_str(),
+                row.cells[0].value.clone().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("HEAD", pb::cell::Value::Text("AB".into())),
+            ("LINE", pb::cell::Value::Text("abcdef".into()))
+        ]
+    );
+}
+
+#[test]
+fn a_record_that_passes_the_end_of_its_block_is_invalid_before_it_is_complete() {
+    let mut stream = RecordStream::new(framed_layout(pb::RecordFraming::BdwRdw), options());
+    // The block has room for five bytes, the record says it has nine.
+    let mut file = vec![0, 9, 0, 0];
+    file.extend(with_word(&ebcdic("ABC01")).iter().take(5));
+    stream.push(&file);
+    let err = stream.next_record().unwrap_err();
+    assert!(
+        matches!(&err, ParseError::Invalid(m) if m.contains("byte 4") && m.contains("5 left")),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn an_input_that_ends_inside_a_block_says_so() {
+    let file = blocked_file();
+    // The first block has 32 bytes: its word, records of 9 and 13 bytes, and
+    // 6 zeros. The input ends behind the first of those records.
+    let end = 4 + 9;
+    let missing = 32 - end;
+    let mut stream = RecordStream::new(framed_layout(pb::RecordFraming::BdwRdw), options());
+    stream.push(&file[..end]);
+    assert_eq!(drain(&mut stream).len(), 1);
+    stream.finish_input();
+    let status = stream.status().unwrap();
+    assert_eq!(status.warnings.len(), 1);
+    assert_eq!(
+        status.warnings[0].code,
+        pb::WarningCode::TrailingPartialRecord as i32
+    );
+    assert!(
+        status.warnings[0]
+            .message
+            .contains(&format!("{missing} of the block's bytes are missing")),
+        "{}",
+        status.warnings[0].message
+    );
+
+    let strict = DecodeOptions {
+        abort_on_error: true,
+        ..options()
+    };
+    let mut stream = RecordStream::new(framed_layout(pb::RecordFraming::BdwRdw), strict);
+    stream.push(&file[..end]);
+    drain(&mut stream);
+    stream.finish_input();
+    assert!(matches!(stream.status(), Err(ParseError::Invalid(_))));
+
+    // A parse the client asked to stop there is not cut short.
+    let first_only = DecodeOptions {
+        max_records: 1,
+        ..options()
+    };
+    let mut stream = RecordStream::new(framed_layout(pb::RecordFraming::BdwRdw), first_only);
+    stream.push(&file[..end]);
+    drain(&mut stream);
+    stream.finish_input();
+    assert_eq!(stream.status().unwrap().warnings, vec![]);
+}
+
+#[test]
+fn a_bad_prefix_field_is_named() {
+    let layout = layout::resolve(&pb::ParseOptions {
+        layout_source: Some(pb::parse_options::LayoutSource::Layout(pb::EbcdicLayout {
+            record_length_field: Some(pb::EbcdicField {
+                name: "LEN".into(),
+                size: 3,
+                r#type: pb::FieldType::ZonedDecimal as i32,
+                sign: pb::SignPosition::LeadingSeparate as i32,
+                ..Default::default()
+            }),
+            records: vec![pb::EbcdicRecordLayout {
+                name: "NOTE".into(),
+                selector: None,
+                fields: vec![pb::EbcdicField {
+                    name: "TEXT".into(),
+                    size: 3,
+                    r#type: pb::FieldType::String as i32,
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut stream = RecordStream::new(layout, options());
+    stream.push(&[0xf0, 0xf0, 0xf6, 0xc1, 0xc2, 0xc3]);
+    let err = stream.next_record().unwrap_err();
+    assert!(
+        matches!(&err, ParseError::Invalid(m) if m.contains("\"LEN\"") && m.contains("byte 0")),
+        "got {err:?}"
+    );
+}

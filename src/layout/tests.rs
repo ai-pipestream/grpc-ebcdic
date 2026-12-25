@@ -441,3 +441,68 @@ fn a_sign_position_that_cannot_be_is_refused_by_name() {
         );
     }
 }
+
+#[test]
+fn descriptor_words_count_in_the_prefix_of_every_layout_form() {
+    let json = br#"{"records": [{"name": "R", "fields": [{"name": "A", "size": 2}]}]}"#;
+    let sources = [
+        pb::parse_options::LayoutSource::LayoutJson(json.to_vec()),
+        pb::parse_options::LayoutSource::Copybook("01 R.\n05 A PIC X(2).\n".into()),
+    ];
+    for source in sources {
+        for (framing, prefix) in [
+            (pb::RecordFraming::Unspecified, 0),
+            (pb::RecordFraming::Rdw, 4),
+            (pb::RecordFraming::BdwRdw, 4),
+        ] {
+            let info = resolve(&pb::ParseOptions {
+                layout_source: Some(source.clone()),
+                record_framing: framing as i32,
+                ..Default::default()
+            })
+            .unwrap()
+            .to_layout_info("cp037");
+            assert_eq!(info.prefix_size, prefix);
+            assert_eq!(info.record_framing, framing as i32);
+        }
+    }
+}
+
+#[test]
+fn a_length_field_and_a_descriptor_word_are_one_too_many() {
+    let mut options = one_field(pb::EbcdicField {
+        name: "A".into(),
+        size: 2,
+        r#type: pb::FieldType::String as i32,
+        ..Default::default()
+    });
+    options.record_framing = pb::RecordFraming::Rdw as i32;
+    assert!(resolve(&options).is_ok());
+    let Some(pb::parse_options::LayoutSource::Layout(layout)) = options.layout_source.as_mut()
+    else {
+        panic!("the layout is a message");
+    };
+    layout.record_length_field = Some(pb::EbcdicField {
+        name: "LEN".into(),
+        size: 2,
+        r#type: pb::FieldType::UnsignedInteger as i32,
+        ..Default::default()
+    });
+    let err = resolve(&options).unwrap_err();
+    assert!(
+        matches!(&err, ParseError::Invalid(m) if m.contains("record_length_field")),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn an_unknown_framing_is_not_implemented() {
+    let mut options = one_field(pb::EbcdicField {
+        name: "A".into(),
+        size: 2,
+        r#type: pb::FieldType::String as i32,
+        ..Default::default()
+    });
+    options.record_framing = 9;
+    assert!(matches!(resolve(&options), Err(ParseError::Unsupported(_))));
+}

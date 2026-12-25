@@ -18,6 +18,49 @@ use crate::proto::v1 as pb;
 
 mod json;
 
+/// The descriptor words in front of the records of a file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Framing {
+    /// None: the layout alone says where a record ends.
+    #[default]
+    None,
+    /// A record descriptor word in front of every record.
+    Record,
+    /// The same, and a block descriptor word in front of every block.
+    BlockAndRecord,
+}
+
+impl Framing {
+    /// Lift the wire value.
+    fn from_proto(value: i32) -> Result<Self, ParseError> {
+        match pb::RecordFraming::try_from(value) {
+            Ok(pb::RecordFraming::Unspecified) => Ok(Self::None),
+            Ok(pb::RecordFraming::Rdw) => Ok(Self::Record),
+            Ok(pb::RecordFraming::BdwRdw) => Ok(Self::BlockAndRecord),
+            Err(_) => Err(ParseError::unsupported(format!(
+                "record_framing {value} is not one this build knows"
+            ))),
+        }
+    }
+
+    /// The wire value.
+    const fn to_proto(self) -> pb::RecordFraming {
+        match self {
+            Self::None => pb::RecordFraming::Unspecified,
+            Self::Record => pb::RecordFraming::Rdw,
+            Self::BlockAndRecord => pb::RecordFraming::BdwRdw,
+        }
+    }
+
+    /// Bytes of descriptor word that belong to every record.
+    const fn record_prefix_bytes(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Record | Self::BlockAndRecord => 4,
+        }
+    }
+}
+
 /// Default schema name, matching Docling's `EbcdicRecordLayout.name` default.
 const DEFAULT_RECORD_NAME: &str = "record";
 
@@ -383,7 +426,10 @@ pub struct Layout {
     pub record_length_field: Option<Field>,
     /// Prefix field selecting the record schema.
     pub record_type_field: Option<Field>,
-    /// Total prefix width, the sum of the prefix fields present.
+    /// The descriptor words in front of the records.
+    pub framing: Framing,
+    /// Total prefix width: the record descriptor word and the prefix fields
+    /// present.
     pub prefix_size: u32,
     /// Which request form the layout came from.
     pub source: pb::LayoutSource,
@@ -428,6 +474,7 @@ impl Layout {
             footer_size: self.footer_size,
             prefix_size: self.prefix_size,
             source: self.source as i32,
+            record_framing: self.framing.to_proto() as i32,
         }
     }
 }
@@ -501,18 +548,20 @@ pub fn resolve(options: &pb::ParseOptions) -> Result<Layout, ParseError> {
              ParseOptions.layout, ParseOptions.layout_json, or ParseOptions.copybook",
         ));
     };
-    match source {
+    let framing = Framing::from_proto(options.record_framing)?;
+    let (raw, source) = match source {
         pb::parse_options::LayoutSource::Layout(layout) => {
-            validate(from_proto(layout)?, pb::LayoutSource::Proto)
+            (from_proto(layout)?, pb::LayoutSource::Proto)
         }
         pb::parse_options::LayoutSource::LayoutJson(bytes) => {
-            validate(json::from_json(bytes)?, pb::LayoutSource::Json)
+            (json::from_json(bytes)?, pb::LayoutSource::Json)
         }
-        pb::parse_options::LayoutSource::Copybook(source) => validate(
+        pb::parse_options::LayoutSource::Copybook(source) => (
             crate::copybook::compile(source)?,
             pb::LayoutSource::Copybook,
         ),
-    }
+    };
+    validate(raw, framing, source)
 }
 
 /// Lift a protobuf layout into the raw shape.
@@ -678,7 +727,11 @@ fn prefix_field(raw: RawField, role: &str) -> Result<Field, ParseError> {
 
 /// Turn a raw layout into a validated one, or say exactly why it cannot be.
 #[allow(clippy::too_many_lines)]
-fn validate(raw: RawLayout, source: pb::LayoutSource) -> Result<Layout, ParseError> {
+fn validate(
+    raw: RawLayout,
+    framing: Framing,
+    source: pb::LayoutSource,
+) -> Result<Layout, ParseError> {
     if raw.records.is_empty() {
         return Err(ParseError::invalid(
             "a layout needs at least one record schema",
@@ -704,16 +757,23 @@ fn validate(raw: RawLayout, source: pb::LayoutSource) -> Result<Layout, ParseErr
              long",
         ));
     }
+    if framing != Framing::None && record_length_field.is_some() {
+        return Err(ParseError::invalid(
+            "record_framing and a record_length_field both say how long a record is: with \
+             descriptor words in front of the records, leave the field out",
+        ));
+    }
     let mut record_type_field = raw
         .record_type_field
         .map(|field| prefix_field(field, "record_type"))
         .transpose()?;
-    let prefix_size = record_length_field.as_ref().map_or(0, |field| field.size)
-        + record_type_field.as_ref().map_or(0, |field| field.size);
-    // The type field sits after the length field, so its offset within the
-    // prefix is whatever the length field occupies.
+    let length_size =
+        framing.record_prefix_bytes() + record_length_field.as_ref().map_or(0, |field| field.size);
+    let prefix_size = length_size + record_type_field.as_ref().map_or(0, |field| field.size);
+    // The type field sits after the length, so its offset within the prefix
+    // is whatever the length occupies.
     if let Some(field) = record_type_field.as_mut() {
-        field.offset = record_length_field.as_ref().map_or(0, |length| length.size);
+        field.offset = length_size;
     }
 
     if raw.records.len() > 1 && record_type_field.is_none() {
@@ -847,6 +907,7 @@ fn validate(raw: RawLayout, source: pb::LayoutSource) -> Result<Layout, ParseErr
         footer_size: raw.footer_size,
         record_length_field,
         record_type_field,
+        framing,
         prefix_size,
         source,
     })

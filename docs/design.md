@@ -16,8 +16,9 @@
 - Compiling arbitrary COBOL source. We accept the already-normalized layout
   (field name, size, type, scale, picture) as `EbcdicLayout`. A later helper
   may compile copybooks offline.
-- Variable-length records (RDW) in v1 unless the layout marks them; default is
-  fixed width = sum of field lengths.
+- Spanned records (RECFM=VS and VBS). Records are of fixed width, the sum of
+  their field lengths, unless the layout has a length field or the request
+  names the descriptor words in front of them (`record_framing`).
 - EBCDIC as a charset for some other format's text layer.
 
 ## 3. Wire API (sketch)

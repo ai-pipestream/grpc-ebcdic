@@ -20,8 +20,11 @@ use crate::decode::{
     FieldValue, decode_binary, decode_packed, decode_text, decode_zoned, is_blank, render_decimal,
 };
 use crate::error::ParseError;
-use crate::layout::{Field, FieldKind, Layout, RecordLayout};
+use crate::layout::{Field, FieldKind, Framing, Layout, RecordLayout};
 use crate::proto::v1 as pb;
+use framing::{Blocks, DESCRIPTOR_BYTES, Next};
+
+mod framing;
 
 /// Decoder settings that do not come from the layout.
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +59,8 @@ pub struct RecordStream {
     received: u64,
     /// Header bytes still to skip.
     header_left: u64,
+    /// The current block of a file whose records come in blocks.
+    blocks: Blocks,
     /// Records emitted so far.
     records_kept: u64,
     /// Bytes of kept records that lay past the end of their schema.
@@ -88,6 +93,7 @@ impl RecordStream {
             buffer_base: 0,
             received: 0,
             header_left,
+            blocks: Blocks::default(),
             records_kept: 0,
             undecoded_bytes: 0,
             records_with_undecoded_bytes: 0,
@@ -168,7 +174,9 @@ impl RecordStream {
     /// # Errors
     ///
     /// [`ParseError::Invalid`] for an undecodable field, a record type no
-    /// schema claims, or a record length shorter than its own prefix.
+    /// schema claims, a record length shorter than its own prefix, or a
+    /// descriptor word that is not one; [`ParseError::Unsupported`] for a
+    /// segment of a spanned record.
     pub fn next_record(&mut self) -> Result<Option<pb::RecordRow>, ParseError> {
         if self.limit_reached {
             return Ok(None);
@@ -183,6 +191,10 @@ impl RecordStream {
             }
         }
 
+        let blocked = self.layout.framing == Framing::BlockAndRecord;
+        if blocked && !self.find_record_in_block()? {
+            return Ok(None);
+        }
         let prefix_size = self.layout.prefix_size as usize;
         if self.available() < prefix_size {
             return Ok(None);
@@ -195,6 +207,9 @@ impl RecordStream {
 
         let (record_index, body_size) = self.read_prefix()?;
         let total = prefix_size + body_size;
+        if blocked {
+            self.blocks.check_record(total, self.buffer_base)?;
+        }
         if self.available() < total {
             return Ok(None);
         }
@@ -229,6 +244,9 @@ impl RecordStream {
             undecoded_bytes,
         };
         self.consume(total);
+        if blocked {
+            self.blocks.read_record(total);
+        }
         self.records_kept += 1;
         if undecoded_bytes > 0 {
             self.undecoded_bytes += undecoded_bytes;
@@ -243,6 +261,19 @@ impl RecordStream {
         Ok(Some(row))
     }
 
+    /// Step over block descriptor words and padding to the next record of a
+    /// blocked file. False when more input is needed first.
+    fn find_record_in_block(&mut self) -> Result<bool, ParseError> {
+        loop {
+            let pending = &self.buffer[self.start..][..self.available()];
+            match self.blocks.next(pending, self.buffer_base)? {
+                Next::Record => return Ok(true),
+                Next::Skip(count) => self.consume(count),
+                Next::Wait => return Ok(false),
+            }
+        }
+    }
+
     /// Read the record prefix and resolve the schema, as its position in the
     /// layout, plus the body length.
     ///
@@ -251,9 +282,15 @@ impl RecordStream {
     fn read_prefix(&self) -> Result<(usize, usize), ParseError> {
         let mut cursor = 0usize;
         let mut declared_length: Option<i128> = None;
+        if self.layout.framing != Framing::None
+            && let Some(word) = self.pending().first_chunk::<DESCRIPTOR_BYTES>()
+        {
+            declared_length = Some(framing::record_length(*word, self.buffer_base)? as i128);
+            cursor += DESCRIPTOR_BYTES;
+        }
         if let Some(field) = self.layout.record_length_field.as_ref() {
             let bytes = &self.pending()[cursor..cursor + field.size as usize];
-            let value = decode_field(field, bytes, &self.options)?;
+            let value = self.decode_prefix_field(field, bytes)?;
             declared_length = Some(match value {
                 FieldValue::Number { unscaled, .. } => unscaled,
                 FieldValue::Text(text) => text.trim().parse::<i128>().map_err(|_| {
@@ -268,7 +305,7 @@ impl RecordStream {
         let mut record_type: Option<String> = None;
         if let Some(field) = self.layout.record_type_field.as_ref() {
             let bytes = &self.pending()[cursor..cursor + field.size as usize];
-            record_type = Some(decode_field(field, bytes, &self.options)?.to_display_string());
+            record_type = Some(self.decode_prefix_field(field, bytes)?.to_display_string());
         }
 
         let Some(record_index) = self.layout.select_index(record_type.as_deref()) else {
@@ -309,6 +346,17 @@ impl RecordStream {
         Ok((record_index, body_size))
     }
 
+    /// Decode a field of the record prefix; an error says which one it was.
+    fn decode_prefix_field(&self, field: &Field, bytes: &[u8]) -> Result<FieldValue, ParseError> {
+        decode_field(field, bytes, &self.options).map_err(|err| match err {
+            ParseError::Invalid(message) => ParseError::Invalid(format!(
+                "prefix field {:?} of the record at byte {}: {message}",
+                field.name, self.buffer_base
+            )),
+            other => other,
+        })
+    }
+
     /// Build the trailer once the input is over and no record is left.
     ///
     /// # Errors
@@ -343,12 +391,20 @@ impl RecordStream {
                 ),
                 byte_offset: self.buffer_base,
             });
-        } else if leftover > 0 {
-            let message = format!(
-                "the input ends inside a record: {leftover} bytes after the last whole record at \
-                 byte {}",
-                self.buffer_base
-            );
+        } else if leftover > 0 || (self.blocks.left() > 0 && !self.limit_reached) {
+            let message = if leftover > 0 {
+                format!(
+                    "the input ends inside a record: {leftover} bytes after the last whole record \
+                     at byte {}",
+                    self.buffer_base
+                )
+            } else {
+                format!(
+                    "the input ends inside a block: {} of the block's bytes are missing at byte {}",
+                    self.blocks.left(),
+                    self.buffer_base
+                )
+            };
             if self.options.abort_on_error {
                 return Err(ParseError::invalid(message));
             }

@@ -399,6 +399,20 @@ total record length, prefix included; set it for variable-length records. The
 declared length may exceed the schema's extent (the surplus is inter-record
 slack and is skipped), while a length shorter than the schema is refused.
 
+A file with RECFM=V or RECFM=VB can arrive with its descriptor words. Set
+`ParseOptions.record_framing`, with any layout form, a copybook too:
+
+- `RECORD_FRAMING_RDW`: a four-byte record descriptor word in front of every
+  record.
+- `RECORD_FRAMING_BDW_RDW`: the same, and a four-byte block descriptor word in
+  front of every block, in the usual or the large-block form.
+
+The record's word gives its length, so such a layout has no
+`record_length_field`; a `record_type_field` is read right after the word. A
+word that is not one, a record that passes the end of its block, or anything
+but zeros after a block's last record is `INVALID_ARGUMENT` with the byte it
+was found at. Spanned records (RECFM=VS and VBS) are `UNIMPLEMENTED`.
+
 `header_size` and `footer_size` bytes are skipped at the boundaries. The footer
 is held back incrementally (any byte more than `footer_size` from the
 high-water mark is definitely data), so a layout with a footer still streams

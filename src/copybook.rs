@@ -24,7 +24,7 @@
 //! - Group items, nested to any depth, flattened to their leaf fields, each
 //!   field keeping the dotted path of the groups it sits under.
 //! - `PIC X`/`A` character items, `PIC 9` numeric items with optional leading
-//!   `S` and a single `V` implied point.
+//!   `S`, a single `V` implied point and a `SIGN` clause.
 //! - `USAGE DISPLAY` (the default), `COMP-3`/`COMPUTATIONAL-3`/
 //!   `PACKED-DECIMAL`, and `COMP`/`COMP-4`/`COMPUTATIONAL`/`BINARY`.
 //! - `OCCURS n [TIMES]` on an elementary item, expanded to `NAME(1)` …
