@@ -14,7 +14,7 @@ use pb::parse_ebcdic_response::Event;
 const HEADER: &str = "HH";
 
 /// Records of three bytes behind a header of two: a type and a value.
-fn options() -> pb::ParseOptions {
+fn options(footer_size: u32) -> pb::ParseOptions {
     let field = |name: &str, size| pb::EbcdicField {
         name: name.into(),
         size,
@@ -30,6 +30,7 @@ fn options() -> pb::ParseOptions {
         layout_source: Some(pb::parse_options::LayoutSource::Layout(pb::EbcdicLayout {
             record_type_field: Some(field("KIND", 1)),
             header_size: 2,
+            footer_size,
             records: vec![
                 record("UNUSED", "U"),
                 record("CARD", "C"),
@@ -46,9 +47,20 @@ fn parse(
     text: &str,
     chunk: usize,
     max_records: u64,
+    fold: DocumentFold,
+) -> (pb::ParseStatus, doc::Document) {
+    parse_with_footer(text, 0, chunk, max_records, fold)
+}
+
+/// The same, for an input whose last `footer` bytes are no records.
+fn parse_with_footer(
+    text: &str,
+    footer: u32,
+    chunk: usize,
+    max_records: u64,
     mut fold: DocumentFold,
 ) -> (pb::ParseStatus, doc::Document) {
-    let layout = layout::resolve(&options()).expect("the layout resolves");
+    let layout = layout::resolve(&options(footer)).expect("the layout resolves");
     let codec = Codec::resolve("cp037").expect("a code page");
     let input = codec.encode(text).expect("the text encodes");
     fold.consume(&Event::LayoutInfo(layout.to_layout_info("cp037")));
@@ -110,6 +122,48 @@ fn a_parse_cut_by_max_records_says_so_in_the_document() {
                 ..Default::default()
             }],
             "in chunks of {chunk}"
+        );
+    }
+}
+
+/// A parse that ends where the records do has cut nothing off, although it
+/// reached `max_records`. A footer is not a record that was left out.
+#[test]
+fn exactly_max_records_is_a_whole_document() {
+    for (text, footer) in [("HHC01I02", 0), ("HHC01I02FFF", 3)] {
+        for chunk in 1..=text.len() {
+            let (status, document) = parse_with_footer(text, footer, chunk, 2, fold());
+            let of = format!("{text} in chunks of {chunk}");
+            assert_eq!((status.records_kept, status.bytes_consumed), (2, 8), "{of}");
+            assert_eq!(
+                (status.truncated, status.trailing_bytes),
+                (false, 0),
+                "{of}"
+            );
+            assert_eq!(
+                (status.warnings, document.warnings),
+                (vec![], vec![]),
+                "{of}"
+            );
+        }
+    }
+}
+
+/// One byte more is input that was not decoded, and the footer is not part of
+/// what the warning counts.
+#[test]
+fn one_byte_past_max_records_is_a_cut() {
+    for chunk in 1..=12 {
+        let (status, document) = parse_with_footer("HHC01I02CFFF", 3, chunk, 2, fold());
+        assert!(status.truncated, "in chunks of {chunk}");
+        assert_eq!(status.trailing_bytes, 0, "in chunks of {chunk}");
+        let [warning] = &document.warnings[..] else {
+            panic!("one warning: {:?}", document.warnings);
+        };
+        assert_eq!(warning.code(), doc::WarningCode::SourceContentTruncated);
+        assert_eq!(
+            warning.message,
+            "stopped after 2 records; 1 bytes of input were not decoded"
         );
     }
 }

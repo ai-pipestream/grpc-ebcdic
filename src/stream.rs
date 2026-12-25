@@ -64,8 +64,8 @@ pub struct RecordStream {
     records_with_undecoded_bytes: u64,
     /// Rows emitted per schema name.
     rows_per_type: BTreeMap<String, u64>,
-    /// Whether `max_records` has been reached.
-    truncated: bool,
+    /// Whether `max_records` has been reached. More input may still follow.
+    limit_reached: bool,
     /// Whether the client's half of the stream has ended.
     input_finished: bool,
 }
@@ -92,7 +92,7 @@ impl RecordStream {
             undecoded_bytes: 0,
             records_with_undecoded_bytes: 0,
             rows_per_type,
-            truncated: false,
+            limit_reached: false,
             input_finished: false,
         }
     }
@@ -104,7 +104,7 @@ impl RecordStream {
     /// a byte count would be absurd. `buffer_base` stays where decoding ended.
     pub fn push(&mut self, chunk: &[u8]) {
         self.received += chunk.len() as u64;
-        if self.truncated {
+        if self.limit_reached {
             self.buffer.clear();
             self.start = 0;
             return;
@@ -170,7 +170,7 @@ impl RecordStream {
     /// [`ParseError::Invalid`] for an undecodable field, a record type no
     /// schema claims, or a record length shorter than its own prefix.
     pub fn next_record(&mut self) -> Result<Option<pb::RecordRow>, ParseError> {
-        if self.truncated {
+        if self.limit_reached {
             return Ok(None);
         }
         if self.header_left > 0 {
@@ -236,7 +236,7 @@ impl RecordStream {
         }
         *self.rows_per_type.entry(record_type).or_default() += 1;
         if self.options.max_records != 0 && self.records_kept >= self.options.max_records {
-            self.truncated = true;
+            self.limit_reached = true;
             self.buffer.clear();
             self.start = 0;
         }
@@ -321,6 +321,7 @@ impl RecordStream {
             "the trailer is only meaningful after the input ends"
         );
         let leftover = self.decodable_end().saturating_sub(self.buffer_base);
+        let truncated = self.limit_reached && leftover > 0;
         let mut warnings = Vec::new();
 
         if self.received < u64::from(self.layout.header_size) + u64::from(self.layout.footer_size) {
@@ -333,13 +334,12 @@ impl RecordStream {
                 ),
                 byte_offset: self.received,
             });
-        } else if self.truncated {
+        } else if truncated {
             warnings.push(pb::ParseWarning {
                 code: pb::WarningCode::MaxRecordsReached as i32,
                 message: format!(
-                    "stopped after {} records; {} bytes of input were not decoded",
-                    self.records_kept,
-                    self.received.saturating_sub(self.buffer_base)
+                    "stopped after {} records; {leftover} bytes of input were not decoded",
+                    self.records_kept
                 ),
                 byte_offset: self.buffer_base,
             });
@@ -364,8 +364,8 @@ impl RecordStream {
             bytes_received: self.received,
             bytes_consumed: self.buffer_base,
             // Bytes that `max_records` left undecoded are not a remainder.
-            trailing_bytes: if self.truncated { 0 } else { leftover },
-            truncated: self.truncated,
+            trailing_bytes: if truncated { 0 } else { leftover },
+            truncated,
             warnings,
             rows_per_record_type: self
                 .rows_per_type
