@@ -693,8 +693,9 @@ fn records_with_descriptor_words_and_no_blocks() {
     );
 }
 
-#[test]
-fn a_record_type_is_read_behind_the_descriptor_word() {
+/// Blocked records of one of two schemas, told apart by a letter behind the
+/// record's word.
+fn typed_layout() -> layout::Layout {
     let record = |name: &str, selector: &str, size| pb::EbcdicRecordLayout {
         name: name.into(),
         selector: Some(selector.into()),
@@ -705,7 +706,7 @@ fn a_record_type_is_read_behind_the_descriptor_word() {
             ..Default::default()
         }],
     };
-    let layout = layout::resolve(&pb::ParseOptions {
+    layout::resolve(&pb::ParseOptions {
         layout_source: Some(pb::parse_options::LayoutSource::Layout(pb::EbcdicLayout {
             record_type_field: Some(pb::EbcdicField {
                 name: "KIND".into(),
@@ -719,10 +720,14 @@ fn a_record_type_is_read_behind_the_descriptor_word() {
         record_framing: pb::RecordFraming::BdwRdw as i32,
         ..Default::default()
     })
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn a_record_type_is_read_behind_the_descriptor_word() {
     let mut block = with_word(&ebcdic("HAB"));
     block.extend(with_word(&ebcdic("Labcdef")));
-    let mut stream = RecordStream::new(layout, options());
+    let mut stream = RecordStream::new(typed_layout(), options());
     stream.push(&with_word(&block));
     let rows = drain(&mut stream);
     assert_eq!(
@@ -736,6 +741,44 @@ fn a_record_type_is_read_behind_the_descriptor_word() {
             ("HEAD", pb::cell::Value::Text("AB".into())),
             ("LINE", pb::cell::Value::Text("abcdef".into()))
         ]
+    );
+}
+
+#[test]
+fn a_block_too_short_for_the_record_type_does_not_take_it_from_the_next() {
+    let mut file = with_word(&with_word(&[]));
+    file.extend(with_word(&with_word(&ebcdic("HAB"))));
+    let mut stream = RecordStream::new(typed_layout(), options());
+    stream.push(&file);
+    let err = stream.next_record().unwrap_err();
+    assert!(
+        matches!(&err, ParseError::Invalid(m) if m.contains("byte 4") && m.contains("4 left")),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn a_record_that_ends_inside_its_filler_is_shorter_than_its_schema() {
+    let layout = |framing: pb::RecordFraming| {
+        layout::resolve(&pb::ParseOptions {
+            layout_source: Some(pb::parse_options::LayoutSource::Copybook(
+                "01 R.\n05 CODE PIC X(3).\n05 FILLER PIC X(4).\n".into(),
+            )),
+            record_framing: framing as i32,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let mut whole = RecordStream::new(layout(pb::RecordFraming::Rdw), options());
+    whole.push(&with_word(&ebcdic("ABC1234")));
+    assert_eq!(drain(&mut whole).len(), 1);
+
+    let mut short = RecordStream::new(layout(pb::RecordFraming::Rdw), options());
+    short.push(&with_word(&ebcdic("ABC123")));
+    let err = short.next_record().unwrap_err();
+    assert!(
+        matches!(&err, ParseError::Invalid(m) if m.contains("is 6 bytes but its filler needs bytes 3..7")),
+        "got {err:?}"
     );
 }
 

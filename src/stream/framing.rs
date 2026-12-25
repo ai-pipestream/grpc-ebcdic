@@ -121,6 +121,23 @@ impl Blocks {
         Ok(())
     }
 
+    /// Check that the block has room for a record's prefix of `size` bytes at
+    /// byte `at`, which is then read from this block and not from the next.
+    ///
+    /// # Errors
+    ///
+    /// [`ParseError::Invalid`] when it has not.
+    pub(super) fn check_prefix(&self, size: usize, at: u64) -> Result<(), ParseError> {
+        if size as u64 > self.left {
+            return Err(ParseError::invalid(format!(
+                "the record at byte {at} needs {size} bytes in front of its fields, and its block \
+                 has {} left",
+                self.left
+            )));
+        }
+        Ok(())
+    }
+
     /// Note that a record of `length` bytes was read.
     pub(super) const fn read_record(&mut self, length: usize) {
         self.left -= length as u64;

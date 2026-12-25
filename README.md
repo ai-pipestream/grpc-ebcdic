@@ -18,7 +18,7 @@ integers, and no value crosses the wire as a float or a JSON blob.
 
 ```bash
 cargo build --release          # protoc is the only non-Rust build dependency
-cargo test                     # 116 tests, no network, no fixture files
+cargo test                     # No network, no fixture files
 cargo clippy --all-targets     # pedantic, clean
 buf lint                       # STANDARD + COMMENTS, no comment ignores
 ./target/release/grpc-ebcdic   # listens on 0.0.0.0:50063
@@ -501,7 +501,7 @@ grpc-ebcdic metrics: parses{started=12,completed=11,failed=1,rejected=0} records
 cargo test
 ```
 
-116 tests, none of which touch the network beyond localhost or the disk at all.
+None of the tests touches the network beyond localhost or the disk at all.
 There are no fixture files: every record is assembled in the test from a
 copybook written as a string literal plus an EBCDIC encoder that writes zoned,
 packed, and binary fields from the COBOL definitions. A round trip is therefore

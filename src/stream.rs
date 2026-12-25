@@ -196,6 +196,9 @@ impl RecordStream {
             return Ok(None);
         }
         let prefix_size = self.layout.prefix_size as usize;
+        if blocked {
+            self.blocks.check_prefix(prefix_size, self.buffer_base)?;
+        }
         if self.available() < prefix_size {
             return Ok(None);
         }
@@ -468,21 +471,25 @@ fn decode_cells(
 ) -> Result<Vec<pb::Cell>, ParseError> {
     let mut cells = Vec::with_capacity(record.fields.len());
     for field in &record.fields {
-        if field.kind == FieldKind::Skip {
-            continue;
-        }
         let start = field.offset as usize;
         let end = start + field.size as usize;
         let Some(bytes) = body.get(start..end) else {
-            // Only reachable with a length-prefixed record whose declared
-            // length is shorter than the schema it selected.
+            // Only reachable with a record whose declared length is shorter
+            // than the schema it selected.
+            let field = match field.kind {
+                FieldKind::Skip => "its filler".to_owned(),
+                _ => format!("field {:?}", field.name),
+            };
             return Err(ParseError::invalid(format!(
-                "record {:?} is {} bytes but field {:?} needs bytes {start}..{end}",
+                "record {:?} is {} bytes but {field} needs bytes {start}..{end}",
                 record.name,
                 body.len(),
-                field.name
             )));
         };
+        // Filler is no cell, but a record has to be long enough for it.
+        if field.kind == FieldKind::Skip {
+            continue;
+        }
         let value = decode_field(field, bytes, options).map_err(|err| match err {
             ParseError::Invalid(message) => ParseError::Invalid(format!(
                 "field {:?} of record {:?}: {message}",
