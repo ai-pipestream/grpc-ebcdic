@@ -497,8 +497,7 @@ async fn many_small_rows_reach_a_client_that_uploads_before_it_reads() {
     // Nothing is read until the server has the whole upload, or has given up
     // on it, in which case the reads below report why.
     tokio::time::timeout(Duration::from_secs(10), async {
-        while metrics.bytes_received.load(Ordering::Relaxed) < total as u64
-            && metrics.parses_failed.load(Ordering::Relaxed) == 0
+        while metrics.bytes_received.load(Ordering::Relaxed) < total as u64 && metrics.failed() == 0
         {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -928,7 +927,7 @@ async fn a_client_that_stops_reading_gives_its_parse_slot_back() {
         }
     }
 
-    assert_eq!(metrics.parses_failed.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.failed(), 1);
     assert_eq!(metrics.parses_completed.load(Ordering::Relaxed), 1);
 
     // When it reads again it drains what was queued and then learns the

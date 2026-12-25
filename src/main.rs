@@ -15,6 +15,8 @@
 //!   with `DEADLINE_EXCEEDED` (default 30, minimum 1).
 //! - `GRPC_EBCDIC_METRICS_INTERVAL_SECONDS` — seconds between metrics lines on
 //!   stdout (default 60; `0` disables them).
+//! - `GRPC_EBCDIC_METRICS_ADDR` — address on which `GET /metrics` gives the same
+//!   numbers to Prometheus (default: none, nothing listens).
 //! - `GRPC_EBCDIC_WINDOW_BYTES` — HTTP/2 initial stream and connection window
 //!   (default 16 MiB). Uploads are bulk transfers, and hyper's 1 MiB default
 //!   paces them at one window per round trip over any real link.
@@ -23,11 +25,13 @@
 // the keepalive numbers below are the fleet's, not ours to round.
 #![allow(clippy::duration_suboptimal_units)]
 
+use std::env::VarError;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use tonic::transport::Server;
 
-use grpc_ebcdic::{EbcdicGrpc, Metrics, server};
+use grpc_ebcdic::{EbcdicGrpc, Metrics, metrics_http, server};
 
 /// TCP keepalive probe interval on an idle connection.
 const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
@@ -76,6 +80,21 @@ where
     T::try_from(number).map_err(|_| format!("{name} is set to {value}, which is out of range"))
 }
 
+/// The address for Prometheus, if the variable that names it is set.
+fn metrics_addr(value: Result<String, VarError>) -> Result<Option<SocketAddr>, String> {
+    match value {
+        Ok(addr) if !addr.trim().is_empty() => addr
+            .trim()
+            .parse()
+            .map(Some)
+            .map_err(|error| format!("GRPC_EBCDIC_METRICS_ADDR={addr}: {error}")),
+        Ok(_) | Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => {
+            Err("GRPC_EBCDIC_METRICS_ADDR is set but is not text".to_owned())
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workers = env_setting(
         "GRPC_EBCDIC_WORKERS",
@@ -100,7 +119,22 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     metrics.spawn_reporter(Duration::from_secs(env_setting(
         "GRPC_EBCDIC_METRICS_INTERVAL_SECONDS",
         60_u64,
-    )?));
+    )?))?;
+    // Bound before anything is served: an address that cannot be used stops
+    // the server, as the one of the service does.
+    if let Some(addr) = metrics_addr(std::env::var("GRPC_EBCDIC_METRICS_ADDR"))? {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|error| format!("GRPC_EBCDIC_METRICS_ADDR={addr}: {error}"))?;
+        eprintln!(
+            "grpc-ebcdic metrics at http://{}/metrics",
+            listener.local_addr()?
+        );
+        tokio::spawn(metrics_http::serve(
+            listener,
+            std::sync::Arc::downgrade(&metrics),
+        ));
+    }
 
     let max_document_mib: u32 = env_setting(
         "GRPC_EBCDIC_MAX_DOCUMENT_MIB",

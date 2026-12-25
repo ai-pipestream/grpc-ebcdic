@@ -30,7 +30,7 @@ use crate::codec::{self, Codec};
 use crate::document_fold::DocumentFold;
 use crate::error::ParseError;
 use crate::layout;
-use crate::metrics::Metrics;
+use crate::metrics::{Call, Metrics, Slot};
 use crate::proto::v1 as pb;
 use crate::proto::v1::ebcdic_parse_service_server::{EbcdicParseService, EbcdicParseServiceServer};
 use crate::stream::{DecodeOptions, RecordStream};
@@ -138,6 +138,113 @@ impl EbcdicGrpc {
             (u64::from(options.max_document_mib) << 20).min(self.max_document_bytes)
         }
     }
+
+    /// Read the options frame and start the parse behind it, which holds `slot`
+    /// until it ends.
+    async fn open(
+        &self,
+        mut inbound: Streaming<pb::ParseEbcdicRequest>,
+        mut slot: Slot,
+        call: &Arc<Call>,
+    ) -> Result<EventStream, NotOpened> {
+        // The options frame is read before the response stream opens, so a bad
+        // layout is a plain unary error with no half-open stream behind it.
+        let idle_timeout = self.idle_timeout;
+        let first = next_frame(&mut inbound, idle_timeout)
+            .await
+            .map_err(|error| match error {
+                NextFrame::ClientGone(status) => NotOpened::ClientGone(status),
+                // The client's own stream error, passed through as it was.
+                NextFrame::Stream(status) => NotOpened::Refused(status),
+                NextFrame::Idle(error) => error.into(),
+            })?;
+        let Some(first) = first else {
+            // tonic ends the request stream like this for a client that
+            // cancelled, too. hyper looks for the cancellation whenever the
+            // call has to wait, and drops it then.
+            tokio::task::yield_now().await;
+            return Err(Status::invalid_argument(
+                "the request stream ended before its options frame",
+            )
+            .into());
+        };
+        let options = match first.frame {
+            Some(pb::parse_ebcdic_request::Frame::Options(options)) => options,
+            Some(pb::parse_ebcdic_request::Frame::Chunk(_)) => {
+                return Err(Status::invalid_argument(
+                    "the first frame must carry options, not data: the server cannot decode bytes \
+                     before it has the layout",
+                )
+                .into());
+            }
+            None => return Err(Status::invalid_argument("the first frame is empty").into()),
+        };
+
+        let codec = Codec::resolve(&options.encoding).map_err(ParseError::from)?;
+        let layout = layout::resolve(&options)?;
+        let decode_options = DecodeOptions {
+            codec,
+            strip_control_characters: options.strip_control_characters.unwrap_or(true),
+            max_records: options.max_records,
+            abort_on_error: options.abort_on_error,
+        };
+        let layout_info = layout.to_layout_info(codec.name());
+        let byte_cap = self.byte_cap(&options);
+        // Built here or not at all: with `emit_document` unset there is no
+        // fold, so the row path costs exactly what it cost before.
+        let fold = options
+            .emit_document
+            .then(|| DocumentFold::new(env!("CARGO_PKG_VERSION")));
+
+        let call = Arc::clone(call);
+        let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+
+        let events = TrailerGuard::new(ReceiverStream::new(rx), Arc::clone(&call));
+
+        tokio::spawn(async move {
+            // Boxed: the parse future carries the layout and fold state across
+            // every await, so it is far too large to keep on the task's stack.
+            let outcome = Box::pin(run_parse(
+                &mut inbound,
+                RecordStream::new(layout, decode_options),
+                layout_info,
+                Limits {
+                    byte_cap,
+                    idle_timeout,
+                },
+                EventSink {
+                    tx: &tx,
+                    fold,
+                    idle_timeout,
+                },
+                &mut slot,
+            ))
+            .await;
+            let error = match outcome {
+                // It is completed when its trailer goes out.
+                Ok(()) => return,
+                Err(Stop::ClientGone(error)) => error,
+                Err(Stop::Failed(error)) => {
+                    call.failed(error.code());
+                    if error.code() == tonic::Code::ResourceExhausted {
+                        Metrics::bump(&slot.metrics().byte_cap_hits);
+                    }
+                    error
+                }
+            };
+            // Held until the parse is decided, so the slot is released when the
+            // parse ends, however it ends, and not when a stalled client
+            // finally reads the error.
+            drop(slot);
+            // Bounded like every other send. If the client is gone or still
+            // not reading, the error is not delivered and the stream ends
+            // without a trailer, which `TrailerGuard` reports as an error
+            // rather than a bare OK.
+            let _ = tokio::time::timeout(idle_timeout, tx.send(Err(Status::from(error)))).await;
+        });
+
+        Ok(Box::pin(events))
+    }
 }
 
 /// The server-streaming half of `ParseEbcdic`.
@@ -161,97 +268,18 @@ impl EbcdicParseService for EbcdicGrpc {
                 self.max_concurrent_parses
             ))
         })?;
-
-        let mut inbound = request.into_inner();
-
-        // The options frame is read before the response stream opens, so a bad
-        // layout is a plain unary error with no half-open stream behind it.
-        let idle_timeout = self.idle_timeout;
-        let first = next_frame(&mut inbound, idle_timeout)
-            .await
-            .map_err(|error| match error {
-                // The client's own stream error, passed through as it was.
-                NextFrame::Stream(status) => status,
-                NextFrame::Idle(error) => Status::from(error),
-            })?
-            .ok_or_else(|| {
-                Status::invalid_argument("the request stream ended before its options frame")
-            })?;
-        let options = match first.frame {
-            Some(pb::parse_ebcdic_request::Frame::Options(options)) => options,
-            Some(pb::parse_ebcdic_request::Frame::Chunk(_)) => {
-                return Err(Status::invalid_argument(
-                    "the first frame must carry options, not data: the server cannot decode bytes \
-                     before it has the layout",
-                ));
+        let slot = Slot::new(permit, &self.metrics);
+        let call = Call::start(&self.metrics);
+        // A call dropped in here, because its client is gone, counts as
+        // cancelled.
+        match self.open(request.into_inner(), slot, &call).await {
+            Ok(events) => Ok(Response::new(events)),
+            Err(NotOpened::ClientGone(status)) => Err(status),
+            Err(NotOpened::Refused(status)) => {
+                call.failed(status.code());
+                Err(status)
             }
-            None => return Err(Status::invalid_argument("the first frame is empty")),
-        };
-
-        let codec = Codec::resolve(&options.encoding).map_err(ParseError::from)?;
-        let layout = layout::resolve(&options)?;
-        let decode_options = DecodeOptions {
-            codec,
-            strip_control_characters: options.strip_control_characters.unwrap_or(true),
-            max_records: options.max_records,
-            abort_on_error: options.abort_on_error,
-        };
-        let layout_info = layout.to_layout_info(codec.name());
-        let byte_cap = self.byte_cap(&options);
-        // Built here or not at all: with `emit_document` unset there is no
-        // fold, so the row path costs exactly what it cost before.
-        let fold = options
-            .emit_document
-            .then(|| DocumentFold::new(env!("CARGO_PKG_VERSION")));
-
-        Metrics::bump(&self.metrics.parses_started);
-        let metrics = Arc::clone(&self.metrics);
-        let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
-
-        tokio::spawn(async move {
-            // Held until the parse is decided, so the slot is released when the
-            // parse ends, however it ends, and not when a stalled client
-            // finally reads the error.
-            let permit = permit;
-            // Boxed: the parse future carries the layout and fold state across
-            // every await, so it is far too large to keep on the task's stack.
-            let outcome = Box::pin(run_parse(
-                &mut inbound,
-                RecordStream::new(layout, decode_options),
-                layout_info,
-                Limits {
-                    byte_cap,
-                    idle_timeout,
-                },
-                EventSink {
-                    tx: &tx,
-                    fold,
-                    idle_timeout,
-                },
-                &metrics,
-            ))
-            .await;
-            drop(permit);
-            match outcome {
-                Ok(()) => Metrics::bump(&metrics.parses_completed),
-                Err(error) => {
-                    Metrics::bump(&metrics.parses_failed);
-                    if error.code() == tonic::Code::ResourceExhausted {
-                        Metrics::bump(&metrics.byte_cap_hits);
-                    }
-                    // Bounded like every other send. If the client is gone or
-                    // still not reading, the error is not delivered and the
-                    // stream ends without a trailer, which `TrailerGuard`
-                    // reports as an error rather than a bare OK.
-                    let _ =
-                        tokio::time::timeout(idle_timeout, tx.send(Err(Status::from(error)))).await;
-                }
-            }
-        });
-
-        Ok(Response::new(
-            Box::pin(TrailerGuard::new(ReceiverStream::new(rx))) as EventStream,
-        ))
+        }
     }
 
     async fn get_service_info(
@@ -288,6 +316,41 @@ impl EbcdicParseService for EbcdicGrpc {
     }
 }
 
+/// Why a call ended before its response opened.
+enum NotOpened {
+    /// It is refused with this status.
+    Refused(Status),
+    /// Its client hung up.
+    ClientGone(Status),
+}
+
+impl From<Status> for NotOpened {
+    fn from(status: Status) -> Self {
+        Self::Refused(status)
+    }
+}
+
+impl From<ParseError> for NotOpened {
+    fn from(error: ParseError) -> Self {
+        Self::Refused(error.into())
+    }
+}
+
+/// Why a parse ended before its trailer.
+enum Stop {
+    /// The parse failed.
+    Failed(ParseError),
+    /// Its client hung up. The error is for a client that is still there after
+    /// all.
+    ClientGone(ParseError),
+}
+
+impl From<ParseError> for Stop {
+    fn from(error: ParseError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// The outbound half of one parse: the channel, and the fold when the request
 /// asked for a Document.
 ///
@@ -307,7 +370,7 @@ impl EventSink<'_> {
     /// Fold one event and send it, treating a closed channel as a cancelled
     /// call and a client that takes nothing for the idle timeout as a stalled
     /// one, so neither holds the parse slot.
-    async fn send(&mut self, event: pb::parse_ebcdic_response::Event) -> Result<(), ParseError> {
+    async fn send(&mut self, event: pb::parse_ebcdic_response::Event) -> Result<(), Stop> {
         if let Some(fold) = self.fold.as_mut() {
             fold.consume(&event);
         }
@@ -315,12 +378,16 @@ impl EventSink<'_> {
             .tx
             .send(Ok(pb::ParseEbcdicResponse { event: Some(event) }));
         match tokio::time::timeout(self.idle_timeout, sent).await {
-            Ok(result) => result
-                .map_err(|_| ParseError::internal("the client stopped reading the event stream")),
+            Ok(result) => result.map_err(|_| {
+                Stop::ClientGone(ParseError::internal(
+                    "the client stopped reading the event stream",
+                ))
+            }),
             Err(_) => Err(ParseError::timed_out(format!(
                 "the client took no event for {} ms; a stalled stream may not hold a parse slot",
                 self.idle_timeout.as_millis()
-            ))),
+            ))
+            .into()),
         }
     }
 
@@ -329,11 +396,12 @@ impl EventSink<'_> {
     /// The order is the contract: the fold's own truncation warnings are
     /// merged into the trailer *before* the fold sees it, the document event
     /// goes out immediately before the trailer, and the trailer stays last.
-    async fn finish(&mut self, mut status: pb::ParseStatus) -> Result<(), ParseError> {
+    async fn finish(&mut self, mut status: pb::ParseStatus, metrics: &Metrics) -> Result<(), Stop> {
         let Some(mut fold) = self.fold.take() else {
             return Box::pin(self.send(pb::parse_ebcdic_response::Event::Status(status))).await;
         };
         status.warnings.extend(fold.truncation_warnings());
+        Metrics::add(&metrics.fold_rows_dropped, fold.rows_dropped());
         let status = pb::parse_ebcdic_response::Event::Status(status);
         fold.consume(&status);
         Box::pin(self.send(pb::parse_ebcdic_response::Event::Document(fold.take()))).await?;
@@ -370,6 +438,8 @@ const BATCH_WAIT: Duration = Duration::from_millis(2);
 struct TrailerGuard {
     /// The events the parse task sent.
     events: ReceiverStream<Result<pb::ParseEbcdicResponse, Status>>,
+    /// The call, which is completed when its trailer goes out.
+    call: Arc<Call>,
     /// Set once a trailer or an error has gone out.
     finished: bool,
     /// Events taken from the channel and not yet handed to the transport.
@@ -387,9 +457,13 @@ struct TrailerGuard {
 
 impl TrailerGuard {
     /// Guard the events arriving on `events`.
-    fn new(events: ReceiverStream<Result<pb::ParseEbcdicResponse, Status>>) -> Self {
+    fn new(
+        events: ReceiverStream<Result<pb::ParseEbcdicResponse, Status>>,
+        call: Arc<Call>,
+    ) -> Self {
         Self {
             events,
+            call,
             finished: false,
             batch: VecDeque::new(),
             batch_bytes: 0,
@@ -427,6 +501,7 @@ impl Stream for TrailerGuard {
                     }
                     Poll::Ready(None) => {
                         this.batch_final = true;
+                        this.call.failed(tonic::Code::Internal);
                         this.batch.push_back(Err(Status::internal(
                             "the parse ended without a ParseStatus trailer",
                         )));
@@ -454,6 +529,9 @@ impl Stream for TrailerGuard {
             this.releasing = false;
             this.batch_bytes = 0;
             this.finished = this.batch_final;
+            if this.finished && item.is_ok() {
+                this.call.completed();
+            }
         }
         Poll::Ready(Some(item))
     }
@@ -469,7 +547,10 @@ struct Limits {
 
 /// Why no frame was read.
 enum NextFrame {
-    /// The request stream itself failed.
+    /// The client hung up or cancelled.
+    ClientGone(Status),
+    /// What the client sent is not a request stream, a frame past the size
+    /// limit for one.
     Stream(Status),
     /// Nothing arrived within the idle timeout.
     Idle(ParseError),
@@ -481,12 +562,25 @@ async fn next_frame(
     idle_timeout: Duration,
 ) -> Result<Option<pb::ParseEbcdicRequest>, NextFrame> {
     match tokio::time::timeout(idle_timeout, inbound.message()).await {
-        Ok(result) => result.map_err(NextFrame::Stream),
+        Ok(result) => result.map_err(|status| {
+            // tonic keeps the transport's error behind a status it made from
+            // one, and has none for a message it refused itself.
+            if std::error::Error::source(&status).is_some() {
+                NextFrame::ClientGone(status)
+            } else {
+                NextFrame::Stream(status)
+            }
+        }),
         Err(_) => Err(NextFrame::Idle(ParseError::timed_out(format!(
             "no request frame arrived for {} ms; an idle stream may not hold a parse slot",
             idle_timeout.as_millis()
         )))),
     }
+}
+
+/// The error for a request stream that failed with `status`.
+fn stream_failed(status: &Status) -> ParseError {
+    ParseError::internal(format!("request stream failed: {status}"))
 }
 
 /// Drive one parse from the first data frame to the trailer.
@@ -500,28 +594,27 @@ async fn run_parse(
     layout_info: pb::LayoutInfo,
     limits: Limits,
     mut sink: EventSink<'_>,
-    metrics: &Metrics,
-) -> Result<(), ParseError> {
+    slot: &mut Slot,
+) -> Result<(), Stop> {
     Box::pin(sink.send(pb::parse_ebcdic_response::Event::LayoutInfo(layout_info))).await?;
 
     loop {
         let frame = match next_frame(inbound, limits.idle_timeout).await {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
-            // The client hung up or cancelled. Nothing to report to it.
-            Err(NextFrame::Stream(status)) => {
-                return Err(ParseError::internal(format!(
-                    "request stream failed: {status}"
-                )));
+            Err(NextFrame::ClientGone(status)) => {
+                return Err(Stop::ClientGone(stream_failed(&status)));
             }
-            Err(NextFrame::Idle(error)) => return Err(error),
+            Err(NextFrame::Stream(status)) => return Err(stream_failed(&status).into()),
+            Err(NextFrame::Idle(error)) => return Err(error.into()),
         };
         let chunk = match frame.frame {
             Some(pb::parse_ebcdic_request::Frame::Chunk(chunk)) => chunk,
             Some(pb::parse_ebcdic_request::Frame::Options(_)) => {
                 return Err(ParseError::invalid(
                     "options may only appear in the first frame of a parse stream",
-                ));
+                )
+                .into());
             }
             None => continue,
         };
@@ -529,29 +622,30 @@ async fn run_parse(
             return Err(ParseError::exhausted(format!(
                 "the input exceeds the {}-byte cap for this stream",
                 limits.byte_cap
-            )));
+            ))
+            .into());
         }
-        Metrics::add(&metrics.bytes_received, chunk.len() as u64);
+        Metrics::add(&slot.metrics().bytes_received, chunk.len() as u64);
         walk.push(&chunk);
-        Box::pin(drain(&mut walk, &mut sink, metrics)).await?;
+        Box::pin(drain(&mut walk, &mut sink, slot)).await?;
     }
 
     walk.finish_input();
-    Box::pin(drain(&mut walk, &mut sink, metrics)).await?;
+    Box::pin(drain(&mut walk, &mut sink, slot)).await?;
     let status = walk.status()?;
     // Boxed: the trailer future holds the status and document messages across
     // two sends, which makes it too large to inline into this frame.
-    Box::pin(sink.finish(status)).await
+    Box::pin(sink.finish(status, slot.metrics())).await
 }
 
 /// Emit every record the walk can produce right now.
 async fn drain(
     walk: &mut RecordStream,
     sink: &mut EventSink<'_>,
-    metrics: &Metrics,
-) -> Result<(), ParseError> {
+    slot: &mut Slot,
+) -> Result<(), Stop> {
     while let Some(row) = walk.next_record()? {
-        Metrics::bump(&metrics.records_emitted);
+        slot.record();
         Box::pin(sink.send(pb::parse_ebcdic_response::Event::Record(row))).await?;
     }
     Ok(())

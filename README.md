@@ -18,7 +18,7 @@ integers, and no value crosses the wire as a float or a JSON blob.
 
 ```bash
 cargo build --release          # protoc is the only non-Rust build dependency
-cargo test                     # 116 tests, no network, no fixture files
+cargo test                     # No network, no fixture files
 cargo clippy --all-targets     # pedantic, clean
 buf lint                       # STANDARD + COMMENTS, no comment ignores
 ./target/release/grpc-ebcdic   # listens on 0.0.0.0:50063
@@ -468,13 +468,28 @@ variable, instead of falling back to the default.
 | `GRPC_EBCDIC_MAX_CONCURRENT_PARSES` | `64` | parses admitted at once; past it, refused not queued |
 | `GRPC_EBCDIC_IDLE_TIMEOUT_SECONDS` | `30` | longest wait for the next request frame, or for the client to take the next event; past it the parse ends with `DEADLINE_EXCEEDED` and frees its slot |
 | `GRPC_EBCDIC_METRICS_INTERVAL_SECONDS` | `60` | metrics line interval; `0` disables |
+| `GRPC_EBCDIC_METRICS_ADDR` | unset | address, such as `0.0.0.0:9463`, on which `GET /metrics` gives the same numbers to Prometheus; unset, nothing listens. It has no access control, so keep it inside your network |
 | `GRPC_EBCDIC_WINDOW_BYTES` | 16 MiB | HTTP/2 initial stream and connection window |
 
 Metrics are one line on stdout per interval:
 
 ```
-grpc-ebcdic metrics: parses{started=12,completed=11,failed=1,rejected=0} records=48213 bytes=1784341 byte_cap_hits=0
+grpc-ebcdic metrics: parses{started=14,completed=11,failed=1,rejected=0,cancelled=1,timed_out=0,in_flight=1} records=48213 bytes=1784341 byte_cap_hits=0 fold_rows_dropped=0 failed{InvalidArgument=1,Unimplemented=0,ResourceExhausted=0,DeadlineExceeded=0,Internal=0,Other=0}
 ```
+
+Every call that gets a parse slot counts as `started`, and ends as exactly one
+of `completed` (its trailer went out), `failed` (it ended with a gRPC error, by
+code in `failed{...}`) and `cancelled` (its client hung up first). So a client
+that goes away is not a failure of the server, and a layout that is refused is
+one, with the code that says why. `timed_out` are the failed calls whose client
+sent or took nothing for the idle timeout, and `fold_rows_dropped` are rows that
+a Document was too full for.
+
+With `GRPC_EBCDIC_METRICS_ADDR` set, `GET /metrics` gives the same as
+`grpc_ebcdic_parses_started_total`, `grpc_ebcdic_parses_failed_total{code="..."}`
+and so on, the gauge `grpc_ebcdic_parses_in_flight`, and two histograms:
+`grpc_ebcdic_parse_duration_seconds`, how long each call held its slot, and
+`grpc_ebcdic_records_per_parse`.
 
 `grpc.health.v1.Health` and server reflection are both registered, and
 `tests/server_wiring.rs` fails if either is dropped from the binary's wiring.
@@ -487,7 +502,7 @@ grpc-ebcdic metrics: parses{started=12,completed=11,failed=1,rejected=0} records
 cargo test
 ```
 
-116 tests, none of which touch the network beyond localhost or the disk at all.
+None of the tests touches the network beyond localhost or the disk at all.
 There are no fixture files: every record is assembled in the test from a
 copybook written as a string literal plus an EBCDIC encoder that writes zoned,
 packed, and binary fields from the COBOL definitions. A round trip is therefore

@@ -65,6 +65,9 @@ ENV GRPC_EBCDIC_ADDR=0.0.0.0:50063 \
     GRPC_EBCDIC_IDLE_TIMEOUT_SECONDS=30 \
     GRPC_EBCDIC_METRICS_INTERVAL_SECONDS=60
 
+# With GRPC_EBCDIC_METRICS_ADDR=0.0.0.0:9463 set, that port serves /metrics to
+# Prometheus. Nothing listens there by default.
+
 # No HEALTHCHECK instruction: the server implements grpc.health.v1.Health, and
 # an orchestrator should probe that rather than have the image shell out to a
 # client binary it would otherwise have no reason to carry.

@@ -9,6 +9,45 @@
 use crate::proto::document::v1 as doc;
 use crate::proto::v1 as pb;
 
+use super::DocumentFold;
+
+impl DocumentFold {
+    /// Warnings for every schema whose rows did not all fit.
+    ///
+    /// Call before [`take`](DocumentFold::take) and merge the result into the trailer:
+    /// a cap that shortens a table without saying so is the silent-truncation
+    /// failure this whole channel exists to avoid.
+    #[must_use]
+    pub fn truncation_warnings(&self) -> Vec<pb::ParseWarning> {
+        self.tables
+            .iter()
+            .filter(|state| state.dropped > 0)
+            .map(|state| pb::ParseWarning {
+                code: pb::WarningCode::DocumentRowsTruncated as i32,
+                message: format!(
+                    "record schema {:?} produced {} rows past the Document fold cap ({} rows \
+                     per schema, about {} bytes per Document); its table holds the first {} and \
+                     {} were dropped. Every row was sent as a `record` event, so re-run with a \
+                     smaller max_records for a whole Document.",
+                    state.name,
+                    state.dropped,
+                    self.row_cap,
+                    self.byte_cap,
+                    state.rows,
+                    state.dropped
+                ),
+                byte_offset: state.first_dropped_offset,
+            })
+            .collect()
+    }
+
+    /// Rows left out of the Document so far because it was full.
+    #[must_use]
+    pub fn rows_dropped(&self) -> u64 {
+        self.tables.iter().map(|state| state.dropped).sum()
+    }
+}
+
 /// `status`'s warnings, in its order, each raised by `source`.
 ///
 /// `tables` are the document's finished tables. A warning about dropped rows
